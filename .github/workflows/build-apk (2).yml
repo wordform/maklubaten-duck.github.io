@@ -1,8 +1,8 @@
 name: Build Claude Profiles APK
 
 # Run it from the "Actions" tab -> "Build Claude Profiles APK" -> "Run workflow".
-# When it finishes (about 6-10 min) the APK is attached to a Release in this repo
-# (Releases section, right side of the repo page) and also saved as an Artifact.
+# v4.0: uses GeckoView (Firefox's engine) instead of the system WebView.
+# The build downloads the newest GeckoView and falls back to older ones if one fails.
 on:
   workflow_dispatch:
 
@@ -12,7 +12,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -35,14 +35,17 @@ jobs:
           set -e
           mkdir -p "$RUNNER_TEMP/proj"
           cd "$RUNNER_TEMP/proj"
-          mkdir -p '.'
           cat > 'settings.gradle.kts' <<'EOF_FILE'
           pluginManagement {
               repositories { google(); mavenCentral(); gradlePluginPortal() }
           }
           dependencyResolutionManagement {
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories { google(); mavenCentral() }
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url = uri("https://maven.mozilla.org/maven2/") }
+              }
           }
           rootProject.name = "ClaudeProfiles"
           include(":app")
@@ -55,7 +58,7 @@ jobs:
           }
           EOF_FILE
           cat > 'gradle.properties' <<'EOF_FILE'
-          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
           android.useAndroidX=true
           android.nonTransitiveRClass=true
           kotlin.code.style=official
@@ -68,6 +71,10 @@ jobs:
               id("org.jetbrains.kotlin.plugin.compose")
           }
 
+          val geckoArtifact: String = (project.findProperty("geckoArtifact") as String?) ?: "geckoview"
+          val geckoVersion: String = (project.findProperty("geckoVersion") as String?)
+              ?: error("geckoVersion not set")
+
           android {
               namespace = "com.personal.claudeprofiles"
               compileSdk = 35
@@ -76,8 +83,9 @@ jobs:
                   applicationId = "com.personal.claudeprofiles"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 12
-                  versionName = "3.0"
+                  versionCode = 13
+                  versionName = "4.0"
+                  ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
               }
 
               signingConfigs {
@@ -108,7 +116,10 @@ jobs:
                   abortOnError = false
               }
               packaging {
-                  resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+                  jniLibs { useLegacyPackaging = true }
+                  resources {
+                      excludes += setOf("/META-INF/{AL2.0,LGPL2.1}", "META-INF/LICENSE*", "META-INF/NOTICE*")
+                  }
               }
           }
 
@@ -119,7 +130,7 @@ jobs:
               implementation("androidx.compose.material3:material3")
               implementation("androidx.activity:activity-compose:1.9.3")
               implementation("androidx.core:core-ktx:1.15.0")
-              implementation("androidx.webkit:webkit:1.12.1")
+              implementation("org.mozilla.geckoview:$geckoArtifact:$geckoVersion")
           }
           EOF_FILE
           mkdir -p 'app/src/main'
@@ -128,6 +139,7 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
               <application
                   android:allowBackup="false"
@@ -266,20 +278,13 @@ jobs:
           cat > 'app/src/main/java/com/personal/claudeprofiles/MainActivity.kt' <<'EOF_FILE'
           package com.personal.claudeprofiles
 
-          import android.annotation.SuppressLint
+          import android.app.Activity
           import android.content.ClipboardManager
           import android.content.Context
           import android.content.Intent
           import android.net.Uri
           import android.os.Bundle
           import android.webkit.MimeTypeMap
-          import android.webkit.RenderProcessGoneDetail
-          import android.webkit.ValueCallback
-          import android.webkit.WebChromeClient
-          import android.webkit.WebResourceError
-          import android.webkit.WebResourceRequest
-          import android.webkit.WebView
-          import android.webkit.WebViewClient
           import androidx.activity.ComponentActivity
           import androidx.activity.compose.BackHandler
           import androidx.activity.compose.rememberLauncherForActivityResult
@@ -303,7 +308,6 @@ jobs:
           import androidx.compose.foundation.lazy.LazyColumn
           import androidx.compose.foundation.lazy.items
           import androidx.compose.material3.AlertDialog
-          import androidx.compose.material3.Button
           import androidx.compose.material3.Card
           import androidx.compose.material3.ExperimentalMaterial3Api
           import androidx.compose.material3.ExtendedFloatingActionButton
@@ -319,12 +323,10 @@ jobs:
           import androidx.compose.material3.lightColorScheme
           import androidx.compose.runtime.Composable
           import androidx.compose.runtime.DisposableEffect
-          import androidx.compose.runtime.LaunchedEffect
           import androidx.compose.runtime.MutableState
           import androidx.compose.runtime.getValue
           import androidx.compose.runtime.mutableStateOf
           import androidx.compose.runtime.remember
-          import androidx.compose.runtime.rememberCoroutineScope
           import androidx.compose.runtime.setValue
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
@@ -333,19 +335,21 @@ jobs:
           import androidx.compose.ui.text.style.TextOverflow
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.viewinterop.AndroidView
-          import androidx.webkit.ProfileStore
-          import androidx.webkit.WebViewCompat
-          import androidx.webkit.WebViewFeature
-          import kotlinx.coroutines.delay
-          import kotlinx.coroutines.launch
           import org.json.JSONArray
           import org.json.JSONObject
+          import org.mozilla.geckoview.AllowOrDeny
+          import org.mozilla.geckoview.GeckoResult
+          import org.mozilla.geckoview.GeckoRuntime
+          import org.mozilla.geckoview.GeckoSession
+          import org.mozilla.geckoview.GeckoSessionSettings
+          import org.mozilla.geckoview.GeckoView
           import java.security.SecureRandom
 
           private const val HOME_URL = "https://claude.ai/new"
 
+          // "acct" + hex id: letters and digits only, used by Gecko as the isolated storage id.
           data class Account(val id: String, val name: String) {
-              val profile: String get() = "acct_$id"
+              val ctxId: String get() = "acct$id"
           }
 
           class Store(ctx: Context) {
@@ -372,12 +376,6 @@ jobs:
                   sp.edit().putInt("counter", n).commit()
                   return n
               }
-
-              fun pending(): Set<String> = HashSet(sp.getStringSet("pending", emptySet()) ?: emptySet())
-
-              fun setPending(s: Set<String>) {
-                  sp.edit().putStringSet("pending", HashSet(s)).commit()
-              }
           }
 
           fun newId(): String {
@@ -386,36 +384,27 @@ jobs:
               return b.joinToString("") { "%02x".format(it) }
           }
 
-          fun profilesSupported(): Boolean = try {
-              WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
-          } catch (e: Throwable) {
-              false
-          }
+          // One Gecko engine for the whole app.
+          object Engine {
+              @Volatile private var rt: GeckoRuntime? = null
 
-          // Deletes profiles of removed accounts. If one is still in use, keep it and retry later.
-          fun purgePending(store: Store) {
-              if (!profilesSupported()) return
-              val left = store.pending().toMutableSet()
-              if (left.isEmpty()) return
-              val ps = try { ProfileStore.getInstance() } catch (e: Throwable) { return }
-              for (name in left.toList()) {
-                  try {
-                      ps.deleteProfile(name)
-                      left.remove(name)
-                  } catch (e: Throwable) {
-                  }
+              @Synchronized
+              fun get(ctx: Context): GeckoRuntime {
+                  rt?.let { return it }
+                  val r = GeckoRuntime.create(ctx.applicationContext)
+                  rt = r
+                  return r
               }
-              store.setPending(left)
           }
 
-          fun flushAllCookies() {
-              if (!profilesSupported()) return
+          // Best effort: wipe the saved login of a deleted account (looked up by name so a missing method can never break the build).
+          fun wipeContext(ctx: Context, ctxId: String) {
               try {
-                  val ps = ProfileStore.getInstance()
-                  for (n in ps.allProfileNames) {
-                      try { ps.getProfile(n)?.cookieManager?.flush() } catch (e: Throwable) { }
-                  }
-              } catch (e: Throwable) { }
+                  val rt = Engine.get(ctx)
+                  val sc = rt.javaClass.getMethod("getStorageController").invoke(rt) ?: return
+                  sc.javaClass.getMethod("clearDataForSessionContext", String::class.java).invoke(sc, ctxId)
+              } catch (e: Throwable) {
+              }
           }
 
           fun isAllowedLink(s: String): Boolean = try {
@@ -434,10 +423,10 @@ jobs:
               ""
           }
 
-          // Opens the system file picker for <input type="file"> in the page.
-          fun pickerIntent(params: WebChromeClient.FileChooserParams?): Intent {
+          // Your file picker: opens the system file manager for <input type="file">.
+          fun pickerIntent(mimeTypes: Array<String>?, multiple: Boolean): Intent {
               val types = LinkedHashSet<String>()
-              params?.acceptTypes?.forEach { raw ->
+              mimeTypes?.forEach { raw ->
                   raw.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }.forEach { t ->
                       if (t.contains("/")) {
                           types.add(t)
@@ -446,7 +435,6 @@ jobs:
                       }
                   }
               }
-              val multiple = params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
               return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                   addCategory(Intent.CATEGORY_OPENABLE)
                   type = "*/*"
@@ -460,8 +448,6 @@ jobs:
           class MainActivity : ComponentActivity() {
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  // Lets you inspect the page from desktop Chrome: chrome://inspect
-                  WebView.setWebContentsDebuggingEnabled(true)
                   enableEdgeToEdge()
                   val store = Store(applicationContext)
                   setContent {
@@ -470,29 +456,16 @@ jobs:
                       }
                   }
               }
-
-              override fun onPause() {
-                  super.onPause()
-                  flushAllCookies()
-              }
           }
 
           @Composable
           fun App(store: Store) {
-              var supported by remember { mutableStateOf(profilesSupported()) }
+              val ctx = LocalContext.current
               var accounts by remember { mutableStateOf(store.load()) }
               var openId by remember { mutableStateOf<String?>(null) }
-              val scope = rememberCoroutineScope()
-
-              LaunchedEffect(supported) {
-                  if (supported) purgePending(store)
-              }
-
               val open = accounts.firstOrNull { it.id == openId }
 
-              if (!supported) {
-                  UpdateScreen(onCheckAgain = { supported = profilesSupported() })
-              } else if (open != null) {
+              if (open != null) {
                   AccountScreen(open, onClose = { openId = null })
               } else {
                   ListScreen(
@@ -510,32 +483,9 @@ jobs:
                       onDelete = { acc ->
                           accounts = accounts.filterNot { it.id == acc.id }
                           store.save(accounts)
-                          store.setPending(store.pending() + acc.profile)
-                          scope.launch {
-                              delay(600)
-                              purgePending(store)
-                          }
+                          wipeContext(ctx, acc.ctxId)
                       }
                   )
-              }
-          }
-
-          @Composable
-          fun UpdateScreen(onCheckAgain: () -> Unit) {
-              Column(
-                  Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
-                  verticalArrangement = Arrangement.Center,
-                  horizontalAlignment = Alignment.CenterHorizontally
-              ) {
-                  Text("WebView update needed", style = MaterialTheme.typography.headlineSmall)
-                  Spacer(Modifier.height(12.dp))
-                  Text(
-                      "Separate logins per account need a newer Android System WebView. " +
-                          "Update \"Android System WebView\" (and Chrome) in the Play Store, then tap Check again.",
-                      textAlign = TextAlign.Center
-                  )
-                  Spacer(Modifier.height(20.dp))
-                  Button(onClick = onCheckAgain) { Text("Check again") }
               }
           }
 
@@ -628,15 +578,16 @@ jobs:
 
           @Composable
           fun AccountScreen(account: Account, onClose: () -> Unit) {
-              val webHolder = remember(account.id) { mutableStateOf<WebView?>(null) }
+              val sessionHolder = remember(account.id) { mutableStateOf<GeckoSession?>(null) }
               var showLink by remember { mutableStateOf(false) }
               var progress by remember(account.id) { mutableStateOf(0) }
               var status by remember(account.id) { mutableStateOf<String?>(null) }
+              var canBack by remember(account.id) { mutableStateOf(false) }
               val tight = PaddingValues(horizontal = 8.dp)
 
               BackHandler {
-                  val w = webHolder.value
-                  if (w != null && w.canGoBack()) w.goBack() else onClose()
+                  val s = sessionHolder.value
+                  if (canBack && s != null) s.goBack() else onClose()
               }
 
               Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
@@ -653,9 +604,9 @@ jobs:
                           textAlign = TextAlign.Center,
                           style = MaterialTheme.typography.titleSmall
                       )
-                      TextButton(onClick = { status = null; webHolder.value?.loadUrl(HOME_URL) }, contentPadding = tight) { Text("New chat") }
+                      TextButton(onClick = { status = null; sessionHolder.value?.loadUri(HOME_URL) }, contentPadding = tight) { Text("New chat") }
                       TextButton(onClick = { showLink = true }, contentPadding = tight) { Text("Paste link") }
-                      TextButton(onClick = { status = null; webHolder.value?.reload() }, contentPadding = tight) { Text("Reload") }
+                      TextButton(onClick = { status = null; sessionHolder.value?.reload() }, contentPadding = tight) { Text("Reload") }
                   }
                   if (progress in 1..99) {
                       LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
@@ -668,12 +619,13 @@ jobs:
                           color = MaterialTheme.colorScheme.onSurfaceVariant
                       )
                   }
-                  AccountWebView(
-                      profileName = account.profile,
-                      webHolder = webHolder,
+                  GeckoAccount(
+                      account = account,
+                      sessionHolder = sessionHolder,
                       modifier = Modifier.weight(1f).fillMaxWidth(),
-                      onProgress = { progress = it },
-                      onStatus = { status = it }
+                      setProgress = { progress = it },
+                      setStatus = { status = it },
+                      setCanBack = { canBack = it }
                   )
               }
 
@@ -681,7 +633,7 @@ jobs:
                   LinkDialog(
                       onDismiss = { showLink = false },
                       onOpen = { url ->
-                          webHolder.value?.loadUrl(url)
+                          sessionHolder.value?.loadUri(url)
                           showLink = false
                       }
                   )
@@ -723,119 +675,159 @@ jobs:
               )
           }
 
-          @SuppressLint("SetJavaScriptEnabled")
           @Composable
-          fun AccountWebView(
-              profileName: String,
-              webHolder: MutableState<WebView?>,
+          fun GeckoAccount(
+              account: Account,
+              sessionHolder: MutableState<GeckoSession?>,
               modifier: Modifier = Modifier,
-              onProgress: (Int) -> Unit = {},
-              onStatus: (String?) -> Unit = {}
+              setProgress: (Int) -> Unit,
+              setStatus: (String?) -> Unit,
+              setCanBack: (Boolean) -> Unit
           ) {
-              val pending = remember { arrayOfNulls<ValueCallback<Array<Uri>>>(1) }
+              val ctx = LocalContext.current
+              val pendingPrompt = remember { arrayOfNulls<GeckoSession.PromptDelegate.FilePrompt>(1) }
+              val pendingResult = remember { arrayOfNulls<GeckoResult<GeckoSession.PromptDelegate.PromptResponse>>(1) }
+
               val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-                  val cb = pending[0]
-                  pending[0] = null
-                  cb?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res.resultCode, res.data))
+                  val prompt = pendingPrompt[0]
+                  val result = pendingResult[0]
+                  pendingPrompt[0] = null
+                  pendingResult[0] = null
+                  if (prompt != null && result != null) {
+                      val uris = ArrayList<Uri>()
+                      if (res.resultCode == Activity.RESULT_OK) {
+                          val cd = res.data?.clipData
+                          if (cd != null) {
+                              for (k in 0 until cd.itemCount) {
+                                  cd.getItemAt(k).uri?.let { uris.add(it) }
+                              }
+                          } else {
+                              res.data?.data?.let { uris.add(it) }
+                          }
+                      }
+                      try {
+                          if (uris.isEmpty()) {
+                              result.complete(prompt.dismiss())
+                          } else if (uris.size == 1) {
+                              result.complete(prompt.confirm(ctx, uris[0]))
+                          } else {
+                              try {
+                                  result.complete(prompt.confirm(ctx, uris.toTypedArray()))
+                              } catch (e: Throwable) {
+                                  result.complete(prompt.confirm(ctx, uris[0]))
+                              }
+                          }
+                      } catch (e: Throwable) {
+                          try { result.complete(prompt.dismiss()) } catch (e2: Throwable) { }
+                      }
+                  }
               }
 
-              DisposableEffect(profileName) {
-                  onDispose { webHolder.value = null }
+              val built = remember(account.id) {
+                  try {
+                      val runtime = Engine.get(ctx)
+                      val s = GeckoSession(GeckoSessionSettings.Builder().contextId(account.ctxId).build())
+
+                      s.progressDelegate = object : GeckoSession.ProgressDelegate {
+                          override fun onPageStart(session: GeckoSession, url: String) {
+                              setStatus(null)
+                          }
+
+                          override fun onProgressChange(session: GeckoSession, progress: Int) {
+                              setProgress(progress)
+                          }
+
+                          override fun onPageStop(session: GeckoSession, success: Boolean) {
+                              setProgress(100)
+                          }
+                      }
+
+                      s.navigationDelegate = object : GeckoSession.NavigationDelegate {
+                          override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
+                              setCanBack(canGoBack)
+                          }
+
+                          // Keep web pages inside this view; block anything that would leave the app.
+                          override fun onLoadRequest(
+                              session: GeckoSession,
+                              request: GeckoSession.NavigationDelegate.LoadRequest
+                          ): GeckoResult<AllowOrDeny>? {
+                              val scheme = try { Uri.parse(request.uri).scheme?.lowercase() } catch (e: Throwable) { null }
+                              val ok = scheme == null || scheme == "http" || scheme == "https" ||
+                                  scheme == "about" || scheme == "blob" || scheme == "data"
+                              return GeckoResult.fromValue(if (ok) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
+                          }
+
+                          // Links that want a new window open in this same view.
+                          override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
+                              session.loadUri(uri)
+                              return null
+                          }
+                      }
+
+                      s.contentDelegate = object : GeckoSession.ContentDelegate {
+                          override fun onCrash(session: GeckoSession) {
+                              setStatus("The page crashed (low memory?). Tap Back, then open the account again.")
+                          }
+                      }
+
+                      // Your own file picker hooked into Gecko's file prompt.
+                      s.promptDelegate = object : GeckoSession.PromptDelegate {
+                          override fun onFilePrompt(
+                              session: GeckoSession,
+                              prompt: GeckoSession.PromptDelegate.FilePrompt
+                          ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+                              try {
+                                  pendingResult[0]?.complete(pendingPrompt[0]?.dismiss())
+                              } catch (e: Throwable) { }
+                              val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                              pendingPrompt[0] = prompt
+                              pendingResult[0] = result
+                              try {
+                                  launcher.launch(pickerIntent(prompt.mimeTypes, true))
+                              } catch (e: Throwable) {
+                                  pendingPrompt[0] = null
+                                  pendingResult[0] = null
+                                  return GeckoResult.fromValue(prompt.dismiss())
+                              }
+                              return result
+                          }
+                      }
+
+                      s.open(runtime)
+                      s.loadUri(HOME_URL)
+                      Result.success(s)
+                  } catch (e: Throwable) {
+                      Result.failure<GeckoSession>(e)
+                  }
+              }
+              val session: GeckoSession? = built.getOrNull()
+              val error: Throwable? = built.exceptionOrNull()
+
+              DisposableEffect(session) {
+                  sessionHolder.value = session
+                  onDispose {
+                      sessionHolder.value = null
+                      try { session?.close() } catch (e: Throwable) { }
+                  }
+              }
+
+              if (session == null) {
+                  Box(modifier.padding(16.dp)) {
+                      Text("The browser engine could not start:\n" + (error?.toString() ?: "unknown error"))
+                  }
+                  return
               }
 
               AndroidView(
                   modifier = modifier,
-                  factory = { ctx ->
-                      val wv = WebView(ctx)
-
-                      // Give this account its own cookie jar / storage. Must happen before loading anything.
-                      var isolated = false
-                      try {
-                          val profile = ProfileStore.getInstance().getOrCreateProfile(profileName)
-                          WebViewCompat.setProfile(wv, profileName)
-                          try { profile.cookieManager.setAcceptThirdPartyCookies(wv, true) } catch (e: Throwable) { }
-                          isolated = true
-                      } catch (e: Throwable) {
-                          isolated = false
-                      }
-
-                      wv.settings.javaScriptEnabled = true
-                      wv.settings.domStorageEnabled = true
-                      wv.settings.allowFileAccess = false
-
-                      wv.webViewClient = object : WebViewClient() {
-                          // Keep web pages inside this view; block anything that would leave the app.
-                          override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                              val s = request.url.scheme?.lowercase()
-                              return !(s == "http" || s == "https" || s == "about")
-                          }
-
-                          override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                              onStatus(null)
-                          }
-
-                          override fun onPageFinished(view: WebView?, url: String?) {
-                              try {
-                                  ProfileStore.getInstance().getProfile(profileName)?.cookieManager?.flush()
-                              } catch (e: Throwable) { }
-                          }
-
-                          override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-                              if (request?.isForMainFrame == true) {
-                                  onStatus("Could not load the page: " + (error?.description ?: "unknown error") + ". Tap Reload.")
-                              }
-                          }
-
-                          override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                              onStatus("The page crashed (low memory?). Tap Back, then open the account again.")
-                              return true
-                          }
-                      }
-
-                      wv.webChromeClient = object : WebChromeClient() {
-                          override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                              onProgress(newProgress)
-                          }
-
-                          override fun onShowFileChooser(
-                              webView: WebView?,
-                              filePathCallback: ValueCallback<Array<Uri>>?,
-                              params: FileChooserParams?
-                          ): Boolean {
-                              pending[0]?.onReceiveValue(null)
-                              pending[0] = filePathCallback
-                              try {
-                                  launcher.launch(pickerIntent(params))
-                              } catch (e: Throwable) {
-                                  pending[0] = null
-                                  filePathCallback?.onReceiveValue(null)
-                              }
-                              return true
-                          }
-                      }
-
-                      webHolder.value = wv
-                      if (isolated) {
-                          wv.loadUrl(HOME_URL)
-                      } else {
-                          // Never load the site without a separate profile: that would mix accounts.
-                          wv.loadData(
-                              "<html><body style='font-family:sans-serif;padding:24px'><h3>Update needed</h3>" +
-                                  "<p>This account could not get its own separate session. " +
-                                  "Update Android System WebView in the Play Store and open this account again.</p></body></html>",
-                              "text/html", "utf-8"
-                          )
-                      }
-                      wv
+                  factory = { c ->
+                      val gv = GeckoView(c)
+                      gv.setSession(session)
+                      gv
                   },
-                  onRelease = { w ->
-                      try {
-                          ProfileStore.getInstance().getProfile(profileName)?.cookieManager?.flush()
-                      } catch (e: Throwable) { }
-                      try {
-                          w.stopLoading()
-                          w.destroy()
-                      } catch (e: Throwable) { }
+                  onRelease = { gv ->
+                      try { gv.releaseSession() } catch (e: Throwable) { }
                   }
               )
           }
@@ -845,9 +837,36 @@ jobs:
           EOF_FILE
           echo "sdk.dir=$ANDROID_HOME" > local.properties
 
-      - name: Build release APK
+      - name: Build release APK (GeckoView, newest first, older as fallback)
         working-directory: ${{ runner.temp }}/proj
-        run: gradle --no-daemon --console=plain :app:assembleRelease
+        run: |
+          # pick <artifact> <max-major>  (0 = no limit): newest numeric version from Mozilla's Maven
+          pick() {
+            curl -fsSL "https://maven.mozilla.org/maven2/org/mozilla/geckoview/$1/maven-metadata.xml" \
+              | grep -oE '<version>[^<]+</version>' | sed -E 's#</?version>##g' \
+              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+              | awk -F. -v m="$2" 'm==0 || $1<=m' | sort -V | tail -1
+          }
+          OK=0
+          TRIED=" "
+          for ART in geckoview geckoview-omni; do
+            for MAX in 0 140 134; do
+              VER=$(pick "$ART" "$MAX" || true)
+              if [ -z "${VER:-}" ]; then continue; fi
+              case "$TRIED" in *" $ART:$VER "*) continue ;; esac
+              TRIED="$TRIED$ART:$VER "
+              echo "=== Trying $ART $VER ==="
+              if gradle --no-daemon --console=plain :app:assembleRelease -PgeckoArtifact="$ART" -PgeckoVersion="$VER"; then
+                echo "=== Built with $ART $VER ==="
+                OK=1
+                break 2
+              fi
+            done
+          done
+          if [ "$OK" != "1" ]; then
+            echo "All GeckoView versions failed to build"
+            exit 1
+          fi
 
       - name: Verify signature
         run: |
