@@ -78,8 +78,8 @@ jobs:
                   applicationId = "com.personal.claudeprofiles"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 7
-                  versionName = "1.6"
+                  versionCode = 8
+                  versionName = "1.7"
               }
 
               signingConfigs {
@@ -688,6 +688,17 @@ jobs:
                       ) {
                           Text("Test display", style = MaterialTheme.typography.labelSmall)
                       }
+                      TextButton(
+                          onClick = {
+                              webHolder.value?.evaluateJavascript(
+                                  "(function(){var s=document.createElement('style');s.textContent='*,*::before,*::after{opacity:1!important;visibility:visible!important;animation:none!important;transition:none!important}';document.head.appendChild(s);})()",
+                                  null
+                              )
+                          },
+                          contentPadding = tight
+                      ) {
+                          Text("Force show", style = MaterialTheme.typography.labelSmall)
+                      }
                   }
                   AccountWebView(
                       account.profile,
@@ -770,6 +781,12 @@ jobs:
                   modifier = modifier,
                   factory = { ctx ->
                       val wv = WebView(ctx)
+                      try {
+                          wv.onResume()
+                          wv.resumeTimers()
+                          wv.isFocusable = true
+                          wv.isFocusableInTouchMode = true
+                      } catch (e: Throwable) { }
                       var isolated = false
                       try {
                           val ps = ProfileStore.getInstance()
@@ -855,13 +872,13 @@ jobs:
                                       view.postDelayed({
                                           try {
                                               view.evaluateJavascript(
-                                                  "(function(){var b=document.body,c=b?getComputedStyle(b):null;return document.readyState+'|'+((b&&b.innerText)||'').length+'|'+innerWidth+'x'+innerHeight+'|sh'+(b?b.scrollHeight:0)+'|'+(c?c.visibility+'/'+c.opacity+'/'+c.display:'')+'|'+((b&&b.innerText)||'').replace(/\\s+/g,' ').slice(0,150)})()"
+                                                  "(function(){var b=document.body,d=document;var e=d.elementFromPoint(innerWidth/2,innerHeight/2),o='',i=0;while(e&&i<4){var cs=getComputedStyle(e);o+=e.tagName+':'+cs.opacity+'/'+cs.visibility+'/'+cs.display+' > ';e=e.parentElement;i++}return d.readyState+'|'+((b&&b.innerText)||'').length+'|'+innerWidth+'x'+innerHeight+'|vis:'+d.visibilityState+'|focus:'+d.hasFocus()+'|'+o})()"
                                               ) { r ->
                                                   val ver = try {
                                                       WebViewCompat.getCurrentWebViewPackage(view.context)?.versionName ?: "?"
                                                   } catch (e: Throwable) { "?" }
                                                   onStatus(
-                                                      "v1.6 | WebView " + ver + " | view " + view.width + "x" + view.height +
+                                                      "v1.7 | WebView " + ver + " | view " + view.width + "x" + view.height +
                                                           " | " + (view.url ?: "").take(40) + " | " + (r ?: "") + " | " + lastJsError.take(120)
                                                   )
                                               }
