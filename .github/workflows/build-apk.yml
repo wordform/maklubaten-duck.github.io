@@ -78,8 +78,8 @@ jobs:
                   applicationId = "com.personal.claudeprofiles"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 4
-                  versionName = "1.3"
+                  versionCode = 6
+                  versionName = "1.5"
               }
 
               signingConfigs {
@@ -178,7 +178,7 @@ jobs:
           cat > 'app/src/main/res/values/colors.xml' <<'EOF_FILE'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <color name="ic_launcher_background">#D97757</color>
+              <color name="ic_launcher_background">#FF0000</color>
           </resources>
           EOF_FILE
           mkdir -p 'app/src/main/res/mipmap-anydpi-v26'
@@ -199,67 +199,67 @@ jobs:
               android:viewportWidth="108"
               android:viewportHeight="108">
               <path
-                  android:strokeColor="#FFF6EE"
+                  android:strokeColor="#0000FF"
                   android:strokeWidth="7.5"
                   android:strokeLineCap="round"
                   android:pathData="M54,54 L54.00,23.00" />
               <path
-                  android:strokeColor="#FFF6EE"
+                  android:strokeColor="#0000FF"
                   android:strokeWidth="6"
                   android:strokeLineCap="round"
                   android:pathData="M54,54 L66.00,33.22" />
               <path
-                  android:strokeColor="#FFF6EE"
+                  android:strokeColor="#0000FF"
                   android:strokeWidth="7"
                   android:strokeLineCap="round"
                   android:pathData="M54,54 L79.98,39.00" />
               <path
-                  android:strokeColor="#FFF6EE"
+                  android:strokeColor="#0000FF"
                   android:strokeWidth="6.5"
                   android:strokeLineCap="round"
                   android:pathData="M54,54 L79.00,54.00" />
               <path
-                  android:strokeColor="#FFF6EE"
+                  android:strokeColor="#0000FF"
                   android:strokeWidth="7.5"
                   android:strokeLineCap="round"
                   android:pathData="M54,54 L81.37,68.55" />
               <path
-                  android:strokeColor="#FFF6EE"
+                  android:strokeColor="#0000FF"
                   android:strokeWidth="6"
                   android:strokeLineCap="round"
                   android:pathData="M54,54 L66.19,73.51" />
               <path
-                  android:strokeColor="#FFF6EE"
+                  android:strokeColor="#0000FF"
                   android:strokeWidth="7"
                   android:strokeLineCap="round"
                   android:pathData="M54,54 L55.05,83.98" />
               <path
-                  android:strokeColor="#FFF6EE"
+                  android:strokeColor="#0000FF"
                   android:strokeWidth="6.5"
                   android:strokeLineCap="round"
                   android:pathData="M54,54 L42.26,76.07" />
               <path
-                  android:strokeColor="#FFF6EE"
+                  android:strokeColor="#0000FF"
                   android:strokeWidth="7.5"
                   android:strokeLineCap="round"
                   android:pathData="M54,54 L27.71,70.43" />
               <path
-                  android:strokeColor="#FFF6EE"
+                  android:strokeColor="#0000FF"
                   android:strokeWidth="6"
                   android:strokeLineCap="round"
                   android:pathData="M54,54 L30.01,54.84" />
               <path
-                  android:strokeColor="#FFF6EE"
+                  android:strokeColor="#0000FF"
                   android:strokeWidth="7"
                   android:strokeLineCap="round"
                   android:pathData="M54,54 L27.51,39.92" />
               <path
-                  android:strokeColor="#FFF6EE"
+                  android:strokeColor="#0000FF"
                   android:strokeWidth="6.5"
                   android:strokeLineCap="round"
                   android:pathData="M54,54 L40.75,32.80" />
               <path
-                  android:fillColor="#FFF6EE"
+                  android:fillColor="#0000FF"
                   android:pathData="M54,54 m-8,0 a8,8 0 1,0 16,0 a8,8 0 1,0 -16,0" />
           </vector>
           EOF_FILE
@@ -638,6 +638,7 @@ jobs:
           fun AccountScreen(account: Account, onClose: () -> Unit) {
               val webHolder = remember(account.id) { mutableStateOf<WebView?>(null) }
               var showLink by remember { mutableStateOf(false) }
+              var safeRender by remember { mutableStateOf(true) }
               var progress by remember(account.id) { mutableStateOf(0) }
               var status by remember(account.id) { mutableStateOf<String?>(null) }
               val tight = PaddingValues(horizontal = 8.dp)
@@ -673,12 +674,19 @@ jobs:
                           color = MaterialTheme.colorScheme.onSurfaceVariant
                       )
                   }
+                  TextButton(onClick = { safeRender = !safeRender }, contentPadding = tight) {
+                      Text(
+                          if (safeRender) "Display mode: Safe (tap to switch to Fast)" else "Display mode: Fast (tap to switch to Safe)",
+                          style = MaterialTheme.typography.labelSmall
+                      )
+                  }
                   AccountWebView(
                       account.profile,
                       webHolder,
                       Modifier.weight(1f).fillMaxWidth(),
                       onProgress = { progress = it },
-                      onStatus = { status = it }
+                      onStatus = { status = it },
+                      safeRender = safeRender
                   )
               }
 
@@ -735,7 +743,8 @@ jobs:
               webHolder: MutableState<WebView?>,
               modifier: Modifier = Modifier,
               onProgress: (Int) -> Unit = {},
-              onStatus: (String?) -> Unit = {}
+              onStatus: (String?) -> Unit = {},
+              safeRender: Boolean = true
           ) {
               val pending = remember { arrayOfNulls<ValueCallback<Array<Uri>>>(1) }
               val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
@@ -837,13 +846,13 @@ jobs:
                                       view.postDelayed({
                                           try {
                                               view.evaluateJavascript(
-                                                  "(function(){return document.readyState+'|'+((document.body&&document.body.innerText)||'').length+'|'+document.title})()"
+                                                  "(function(){var b=document.body,c=b?getComputedStyle(b):null;return document.readyState+'|'+((b&&b.innerText)||'').length+'|'+innerWidth+'x'+innerHeight+'|sh'+(b?b.scrollHeight:0)+'|'+(c?c.visibility+'/'+c.opacity+'/'+c.display:'')})()"
                                               ) { r ->
                                                   val ver = try {
                                                       WebViewCompat.getCurrentWebViewPackage(view.context)?.versionName ?: "?"
                                                   } catch (e: Throwable) { "?" }
                                                   onStatus(
-                                                      "v1.3 | WebView " + ver + " | view " + view.width + "x" + view.height +
+                                                      "v1.5 | WebView " + ver + " | view " + view.width + "x" + view.height +
                                                           " | " + (view.url ?: "").take(40) + " | " + (r ?: "") + " | " + lastJsError.take(120)
                                                   )
                                               }
@@ -909,7 +918,16 @@ jobs:
                               "text/html", "utf-8"
                           )
                       }
+                      try { wv.setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null) } catch (e: Throwable) { }
                       wv
+                  },
+                  update = { v ->
+                      try {
+                          v.setLayerType(
+                              if (safeRender) android.view.View.LAYER_TYPE_SOFTWARE else android.view.View.LAYER_TYPE_HARDWARE,
+                              null
+                          )
+                      } catch (e: Throwable) { }
                   },
                   onRelease = { w ->
                       try {
