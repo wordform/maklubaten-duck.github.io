@@ -78,8 +78,8 @@ jobs:
                   applicationId = "com.personal.claudeprofiles"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 3
-                  versionName = "1.2"
+                  versionCode = 4
+                  versionName = "1.3"
               }
 
               signingConfigs {
@@ -336,6 +336,7 @@ jobs:
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.viewinterop.AndroidView
           import androidx.webkit.ProfileStore
+          import androidx.webkit.WebSettingsCompat
           import androidx.webkit.WebViewCompat
           import androidx.webkit.WebViewFeature
           import kotlinx.coroutines.delay
@@ -669,7 +670,7 @@ jobs:
                           it,
                           Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                           style = MaterialTheme.typography.bodySmall,
-                          color = MaterialTheme.colorScheme.error
+                          color = MaterialTheme.colorScheme.onSurfaceVariant
                       )
                   }
                   AccountWebView(
@@ -777,6 +778,12 @@ jobs:
                                   .replace(Regex("Version/\\d+\\.\\d+ "), "")
                           } catch (e: Throwable) { }
                       }
+                      try {
+                          if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                              WebSettingsCompat.setRequestedWithHeaderOriginAllowList(wv.settings, emptySet())
+                          }
+                      } catch (e: Throwable) { }
+                      try { wv.setBackgroundColor(android.graphics.Color.WHITE) } catch (e: Throwable) { }
                       var lastJsError = ""
                       var homeRedirects = 0
 
@@ -824,20 +831,26 @@ jobs:
                                   }
                               } catch (e: Throwable) { }
 
-                              // If the page is still empty a few seconds later, say why instead of showing nothing.
-                              view?.postDelayed({
-                                  try {
-                                      view.evaluateJavascript("(document.body && document.body.innerText || '').length") { r ->
-                                          val n = r?.trim('"')?.toIntOrNull() ?: 0
-                                          if (n < 20) {
-                                              val ver = try {
-                                                  WebViewCompat.getCurrentWebViewPackage(view.context)?.versionName ?: "?"
-                                              } catch (e: Throwable) { "?" }
-                                              onStatus("Page looks blank. WebView " + ver + ". " + lastJsError.take(160))
-                                          }
-                                      }
-                                  } catch (e: Throwable) { }
-                              }, 7000)
+                              // Diagnostic line: always shown a few seconds after a page loads.
+                              if (view != null) {
+                                  for (delayMs in longArrayOf(5000L, 12000L)) {
+                                      view.postDelayed({
+                                          try {
+                                              view.evaluateJavascript(
+                                                  "(function(){return document.readyState+'|'+((document.body&&document.body.innerText)||'').length+'|'+document.title})()"
+                                              ) { r ->
+                                                  val ver = try {
+                                                      WebViewCompat.getCurrentWebViewPackage(view.context)?.versionName ?: "?"
+                                                  } catch (e: Throwable) { "?" }
+                                                  onStatus(
+                                                      "v1.3 | WebView " + ver + " | view " + view.width + "x" + view.height +
+                                                          " | " + (view.url ?: "").take(40) + " | " + (r ?: "") + " | " + lastJsError.take(120)
+                                                  )
+                                              }
+                                          } catch (e: Throwable) { }
+                                      }, delayMs)
+                                  }
+                              }
                           }
                       }
 
