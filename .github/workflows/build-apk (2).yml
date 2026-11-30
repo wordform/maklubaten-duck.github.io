@@ -78,8 +78,8 @@ jobs:
                   applicationId = "com.personal.claudeprofiles"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 8
-                  versionName = "1.7"
+                  versionCode = 9
+                  versionName = "1.8"
               }
 
               signingConfigs {
@@ -691,13 +691,37 @@ jobs:
                       TextButton(
                           onClick = {
                               webHolder.value?.evaluateJavascript(
-                                  "(function(){var s=document.createElement('style');s.textContent='*,*::before,*::after{opacity:1!important;visibility:visible!important;animation:none!important;transition:none!important}';document.head.appendChild(s);})()",
+                                  "(function(){var css='*,*::before,*::after{opacity:1!important;visibility:visible!important;animation:none!important;transition:none!important;transform:none!important;pointer-events:auto!important}';try{var sh=new CSSStyleSheet();sh.replaceSync(css);document.adoptedStyleSheets=[...document.adoptedStyleSheets,sh]}catch(e){var s=document.createElement('style');s.textContent=css;document.head.appendChild(s)}})()",
                                   null
                               )
                           },
                           contentPadding = tight
                       ) {
                           Text("Force show", style = MaterialTheme.typography.labelSmall)
+                      }
+                  }
+                  Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                      TextButton(
+                          onClick = {
+                              webHolder.value?.evaluateJavascript(
+                                  "(function(){var m=document.querySelector('meta[name=viewport]');if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m)}m.setAttribute('content','width=1000,initial-scale=0.36')})()",
+                                  null
+                              )
+                          },
+                          contentPadding = tight
+                      ) {
+                          Text("Wide view", style = MaterialTheme.typography.labelSmall)
+                      }
+                      TextButton(
+                          onClick = {
+                              webHolder.value?.evaluateJavascript(
+                                  "(function(){document.body.style.setProperty('background','#ffe9a8','important');document.body.style.setProperty('min-height','100vh','important');document.documentElement.style.setProperty('height','auto','important')})()",
+                                  null
+                              )
+                          },
+                          contentPadding = tight
+                      ) {
+                          Text("Paint test", style = MaterialTheme.typography.labelSmall)
                       }
                   }
                   AccountWebView(
@@ -872,13 +896,13 @@ jobs:
                                       view.postDelayed({
                                           try {
                                               view.evaluateJavascript(
-                                                  "(function(){var b=document.body,d=document;var e=d.elementFromPoint(innerWidth/2,innerHeight/2),o='',i=0;while(e&&i<4){var cs=getComputedStyle(e);o+=e.tagName+':'+cs.opacity+'/'+cs.visibility+'/'+cs.display+' > ';e=e.parentElement;i++}return d.readyState+'|'+((b&&b.innerText)||'').length+'|'+innerWidth+'x'+innerHeight+'|vis:'+d.visibilityState+'|focus:'+d.hasFocus()+'|'+o})()"
+                                                  "(function(){var d=document,w=d.createTreeWalker(d.body,NodeFilter.SHOW_TEXT),n,p=null;while(n=w.nextNode()){if(n.nodeValue.trim().length>12){p=n.parentElement;break}}var o='',i=0;while(p&&i<5){var r=p.getBoundingClientRect(),c=getComputedStyle(p);o+=p.tagName+' '+Math.round(r.width)+'x'+Math.round(r.height)+'@'+Math.round(r.left)+','+Math.round(r.top)+' o'+c.opacity+' '+c.visibility+' pe:'+c.pointerEvents+' tr:'+c.transform.slice(0,20)+' ov:'+c.overflow+' | ';p=p.parentElement;i++}return d.readyState+'|'+innerWidth+'x'+innerHeight+'|'+o})()"
                                               ) { r ->
                                                   val ver = try {
                                                       WebViewCompat.getCurrentWebViewPackage(view.context)?.versionName ?: "?"
                                                   } catch (e: Throwable) { "?" }
                                                   onStatus(
-                                                      "v1.7 | WebView " + ver + " | view " + view.width + "x" + view.height +
+                                                      "v1.8 | WebView " + ver + " | view " + view.width + "x" + view.height +
                                                           " | " + (view.url ?: "").take(40) + " | " + (r ?: "") + " | " + lastJsError.take(120)
                                                   )
                                               }
