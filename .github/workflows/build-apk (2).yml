@@ -78,8 +78,8 @@ jobs:
                   applicationId = "com.personal.claudeprofiles"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 10
-                  versionName = "1.9"
+                  versionCode = 11
+                  versionName = "2.0"
               }
 
               signingConfigs {
@@ -853,6 +853,55 @@ jobs:
                               return !(s == "http" || s == "https" || s == "about")
                           }
 
+                          // This phone's WebView reports every viewport-height unit (vh/dvh/svh) as 0, which collapses
+                          // Claude's full-height layout. Rewrite those units in the site's stylesheets to use a pixel
+                          // variable (--cvh = 1% of the real screen height) that we keep up to date.
+                          override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): android.webkit.WebResourceResponse? {
+                              try {
+                                  val r = request ?: return null
+                                  if (r.method != "GET") return null
+                                  val u = r.url ?: return null
+                                  if (u.scheme?.lowercase() != "https") return null
+                                  if (!(u.path ?: "").endsWith(".css")) return null
+                                  val c = java.net.URL(u.toString()).openConnection() as java.net.HttpURLConnection
+                                  c.connectTimeout = 15000
+                                  c.readTimeout = 20000
+                                  for ((k, v) in r.requestHeaders) {
+                                      if (!k.equals("Accept-Encoding", true) && !k.equals("Range", true)) c.setRequestProperty(k, v)
+                                  }
+                                  if (c.responseCode != 200) {
+                                      c.disconnect()
+                                      return null
+                                  }
+                                  val raw = c.inputStream.use { it.readBytes() }
+                                  var text = String(raw, Charsets.UTF_8)
+                                  val px = try {
+                                      val h = if ((view?.height ?: 0) > 0) view!!.height else 1200
+                                      val d = view?.resources?.displayMetrics?.density ?: 2f
+                                      h / d / 100f
+                                  } catch (e: Throwable) { 6f }
+                                  text = Regex("(-?\\d*\\.?\\d+)(?:dvh|svh|lvh|vh)(?![a-zA-Z0-9])").replace(text) {
+                                      "calc(var(--cvh,1vh)*" + it.groupValues[1] + ")"
+                                  }
+                                  text = text + "\n:root{--cvh:" + px + "px}\n"
+                                  val hdrs = HashMap<String, String>()
+                                  for ((k, v) in c.headerFields) {
+                                      if (k == null || v.isNullOrEmpty()) continue
+                                      val kl = k.lowercase()
+                                      if (kl == "content-encoding" || kl == "content-length" || kl == "transfer-encoding" || kl == "content-type") continue
+                                      hdrs[k] = v[0]
+                                  }
+                                  if (!hdrs.keys.any { it.equals("Access-Control-Allow-Origin", true) }) hdrs["Access-Control-Allow-Origin"] = "*"
+                                  val mime = (c.contentType ?: "text/css").substringBefore(";").trim().ifEmpty { "text/css" }
+                                  return android.webkit.WebResourceResponse(
+                                      mime, "utf-8", 200, "OK", hdrs,
+                                      java.io.ByteArrayInputStream(text.toByteArray(Charsets.UTF_8))
+                                  )
+                              } catch (e: Throwable) {
+                                  return null
+                              }
+                          }
+
                           override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                               onStatus(null)
                           }
@@ -890,19 +939,24 @@ jobs:
                                   }
                               } catch (e: Throwable) { }
 
+                              view?.evaluateJavascript(
+                                  "(function(){window.__cvh=function(){try{document.documentElement.style.setProperty('--cvh',(innerHeight/100)+'px')}catch(e){}};window.__cvh();if(!window.__cvhr){window.__cvhr=1;addEventListener('resize',window.__cvh)}})()",
+                                  null
+                              )
+
                               // Diagnostic line: always shown a few seconds after a page loads.
                               if (view != null) {
                                   for (delayMs in longArrayOf(5000L, 12000L)) {
                                       view.postDelayed({
                                           try {
                                               view.evaluateJavascript(
-                                                  "(function(){var d=document,de=d.documentElement,H=innerHeight;function u(x){var t=d.createElement('div');t.style.cssText='position:fixed;left:0;top:0;width:1px;visibility:hidden;height:'+x;de.appendChild(t);var h=t.offsetHeight;t.remove();return h}function c(){var e=d.elementFromPoint(innerWidth/2,H/2);return e?e.tagName+'.'+(e.className+'').slice(0,14):'none'}var out='vh/dvh/svh='+u('100vh')+'/'+u('100dvh')+'/'+u('100svh')+' innerH='+H+' html='+Math.round(de.getBoundingClientRect().height)+' mid='+c();if(de.getBoundingClientRect().height<50){var css='html,body{height:'+H+'px!important;min-height:'+H+'px!important}body>div:first-of-type,#root,#__next{height:'+H+'px!important;min-height:'+H+'px!important}';try{var sh=new CSSStyleSheet();sh.replaceSync(css);d.adoptedStyleSheets=[...d.adoptedStyleSheets,sh]}catch(e){var s=d.createElement('style');s.textContent=css;d.head.appendChild(s)}out+=' | FIXED html='+Math.round(de.getBoundingClientRect().height)+' mid='+c()}return out})()"
+                                                  "(function(){var d=document,de=d.documentElement,H=innerHeight;function u(x){var t=d.createElement('div');t.style.cssText='position:fixed;left:0;top:0;width:1px;visibility:hidden;height:'+x;de.appendChild(t);var h=t.offsetHeight;t.remove();return h}function c(){var e=d.elementFromPoint(innerWidth/2,H/2);return e?e.tagName+'.'+(e.className+'').slice(0,14):'none'}var out='cvh='+getComputedStyle(de).getPropertyValue('--cvh')+' vh/dvh/svh='+u('100vh')+'/'+u('100dvh')+'/'+u('100svh')+' innerH='+H+' html='+Math.round(de.getBoundingClientRect().height)+' mid='+c();if(de.getBoundingClientRect().height<50){var css='html,body{height:'+H+'px!important;min-height:'+H+'px!important}body>div:first-of-type,#root,#__next{height:'+H+'px!important;min-height:'+H+'px!important}';try{var sh=new CSSStyleSheet();sh.replaceSync(css);d.adoptedStyleSheets=[...d.adoptedStyleSheets,sh]}catch(e){var s=d.createElement('style');s.textContent=css;d.head.appendChild(s)}out+=' | FIXED html='+Math.round(de.getBoundingClientRect().height)+' mid='+c()}return out})()"
                                               ) { r ->
                                                   val ver = try {
                                                       WebViewCompat.getCurrentWebViewPackage(view.context)?.versionName ?: "?"
                                                   } catch (e: Throwable) { "?" }
                                                   onStatus(
-                                                      "v1.9 | WebView " + ver + " | view " + view.width + "x" + view.height +
+                                                      "v2.0 | WebView " + ver + " | view " + view.width + "x" + view.height +
                                                           " | " + (view.url ?: "").take(40) + " | " + (r ?: "") + " | " + lastJsError.take(120)
                                                   )
                                               }
