@@ -1,6 +1,7 @@
 name: Build Claude Profiles APK
 
 # Run it from the "Actions" tab -> "Build Claude Profiles APK" -> "Run workflow".
+# v4.1: file-pick fix (copies picked files into app cache). Same signing key, so it updates in place.
 # v4.0: uses GeckoView (Firefox's engine) instead of the system WebView.
 # The build downloads the newest GeckoView and falls back to older ones if one fails.
 on:
@@ -83,8 +84,8 @@ jobs:
                   applicationId = "com.personal.claudeprofiles"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 13
-                  versionName = "4.0"
+                  versionCode = 14
+                  versionName = "4.1"
                   ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
               }
 
@@ -445,6 +446,33 @@ jobs:
               }
           }
 
+          // Copies a picked document into the app cache and returns a file:// uri (null on failure).
+          fun copyToCache(ctx: Context, uri: Uri): Uri? = try {
+              var name = "file"
+              try {
+                  ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                      if (c.moveToFirst()) c.getString(0)?.let { name = it }
+                  }
+              } catch (e: Throwable) { }
+              name = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifEmpty { "file" }
+              val root = java.io.File(ctx.cacheDir, "picked")
+              // tidy up copies older than a day
+              val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+              root.listFiles()?.forEach { if (it.lastModified() < cutoff) it.deleteRecursively() }
+              val dir = java.io.File(root, newId())
+              dir.mkdirs()
+              val out = java.io.File(dir, name)
+              val input = ctx.contentResolver.openInputStream(uri)
+              if (input == null) {
+                  null
+              } else {
+                  input.use { i -> out.outputStream().use { o -> i.copyTo(o) } }
+                  Uri.fromFile(out)
+              }
+          } catch (e: Throwable) {
+              null
+          }
+
           class MainActivity : ComponentActivity() {
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -689,41 +717,64 @@ jobs:
               val pendingResult = remember { arrayOfNulls<GeckoResult<GeckoSession.PromptDelegate.PromptResponse>>(1) }
 
               val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-                  val prompt = pendingPrompt[0]
-                  val result = pendingResult[0]
-                  pendingPrompt[0] = null
-                  pendingResult[0] = null
-                  if (prompt != null && result != null) {
-                      val uris = ArrayList<Uri>()
-                      if (res.resultCode == Activity.RESULT_OK) {
-                          val cd = res.data?.clipData
-                          if (cd != null) {
-                              for (k in 0 until cd.itemCount) {
-                                  cd.getItemAt(k).uri?.let { uris.add(it) }
-                              }
-                          } else {
-                              res.data?.data?.let { uris.add(it) }
+              val prompt = pendingPrompt[0]
+              val result = pendingResult[0]
+              pendingPrompt[0] = null
+              pendingResult[0] = null
+              if (prompt != null && result != null) {
+                  val uris = ArrayList<Uri>()
+                  if (res.resultCode == Activity.RESULT_OK) {
+                      val cd = res.data?.clipData
+                      if (cd != null) {
+                          for (k in 0 until cd.itemCount) {
+                              cd.getItemAt(k).uri?.let { uris.add(it) }
                           }
-                      }
-                      try {
-                          if (uris.isEmpty()) {
-                              result.complete(prompt.dismiss())
-                          } else if (uris.size == 1) {
-                              result.complete(prompt.confirm(ctx, uris[0]))
-                          } else {
-                              try {
-                                  result.complete(prompt.confirm(ctx, uris.toTypedArray()))
-                              } catch (e: Throwable) {
-                                  result.complete(prompt.confirm(ctx, uris[0]))
-                              }
-                          }
-                      } catch (e: Throwable) {
-                          try { result.complete(prompt.dismiss()) } catch (e2: Throwable) { }
+                      } else {
+                          res.data?.data?.let { uris.add(it) }
                       }
                   }
+                  val appCtx = ctx.applicationContext
+                  val main = android.os.Handler(android.os.Looper.getMainLooper())
+                  Thread {
+                      // Copy each picked file into the app's own cache first, so the browser
+                      // engine never depends on the file manager's content:// permission.
+                      val copied = ArrayList<Uri>()
+                      for (u in uris) {
+                          copyToCache(appCtx, u)?.let { copied.add(it) }
+                      }
+                      main.post {
+                          try {
+                              if (uris.isEmpty()) {
+                                  result.complete(prompt.dismiss())
+                              } else {
+                                  val send = if (copied.isNotEmpty()) copied else uris
+                                  var done = false
+                                  if (send.size > 1) {
+                                      try {
+                                          result.complete(prompt.confirm(appCtx, send.toTypedArray()))
+                                          done = true
+                                      } catch (e: Throwable) { }
+                                  }
+                                  if (!done) {
+                                      try {
+                                          result.complete(prompt.confirm(appCtx, send[0]))
+                                      } catch (e: Throwable) {
+                                          // last resort: the original content:// uri
+                                          result.complete(prompt.confirm(appCtx, uris[0]))
+                                      }
+                                  }
+                                  if (copied.isEmpty()) setStatus("Could not copy the file; trying the direct link.")
+                              }
+                          } catch (e: Throwable) {
+                              setStatus("File could not be attached: " + e.toString())
+                              try { result.complete(prompt.dismiss()) } catch (e2: Throwable) { }
+                          }
+                      }
+                  }.start()
               }
+          }
 
-              val built = remember(account.id) {
+          val built = remember(account.id) {
                   try {
                       val runtime = Engine.get(ctx)
                       val s = GeckoSession(GeckoSessionSettings.Builder().contextId(account.ctxId).build())
