@@ -28,6 +28,8 @@ jobs:
           gradle-version: "8.10.2"
 
       - name: Write app source
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
         run: |
           set -e
           mkdir -p "$RUNNER_TEMP/proj"
@@ -79,8 +81,8 @@ jobs:
                   applicationId = "com.personal.claudeautomator"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 3
+                  versionName = "1.2"
               }
 
               signingConfigs {
@@ -295,7 +297,7 @@ jobs:
 
               fun log(msg: String) {
                   val line = "[${timeFmt.format(Date())}] $msg"
-                  _logs.value = (_logs.value + line).takeLast(120)
+                  _logs.value = (_logs.value + line).takeLast(150)
               }
 
               fun clearLogs() {
@@ -362,6 +364,7 @@ jobs:
           import android.view.WindowManager
           import android.view.accessibility.AccessibilityEvent
           import android.view.accessibility.AccessibilityNodeInfo
+          import android.view.accessibility.AccessibilityWindowInfo
           import android.widget.Button
           import android.widget.LinearLayout
           import android.widget.TextView
@@ -384,20 +387,20 @@ jobs:
               private var windowManager: WindowManager? = null
               private var overlayView: LinearLayout? = null
               private var overlayStatusText: TextView? = null
-              private var overlayStopBtn: Button? = null
 
               private val duckRegex = Regex("""\b([a-zA-Z0-9]+-[a-zA-Z0-9]+-[a-zA-Z0-9]+)@duck\.com\b""")
+              private val ignoredDuckEmails = mutableSetOf("maklubaten@duck.com")
 
               override fun onServiceConnected() {
                   super.onServiceConnected()
                   AutomationState.serviceInstance = this
                   AutomationState.setServiceConnected(true)
-                  AutomationState.log("Accessibility service connected")
+                  AutomationState.log("Accessibility service connected (v1.2)")
                   setupOverlay()
               }
 
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-                  // Polled on demand during automation steps.
+                  // Polled explicitly at planned steps.
               }
 
               override fun onInterrupt() {
@@ -421,12 +424,12 @@ jobs:
                       val container = LinearLayout(this).apply {
                           orientation = LinearLayout.HORIZONTAL
                           gravity = Gravity.CENTER_VERTICAL
-                          setBackgroundColor(Color.argb(215, 15, 23, 42))
+                          setBackgroundColor(Color.argb(220, 15, 23, 42))
                           setPadding(24, 14, 18, 14)
                       }
 
                       val tv = TextView(this).apply {
-                          text = "Automator Ready"
+                          text = "Automator v1.2"
                           setTextColor(Color.WHITE)
                           textSize = 12f
                           maxLines = 2
@@ -463,7 +466,6 @@ jobs:
                       wm.addView(container, params)
                       overlayView = container
                       overlayStatusText = tv
-                      overlayStopBtn = stopBtn
                   } catch (e: Throwable) {
                       AutomationState.log("Overlay init skipped: ${e.message}")
                   }
@@ -497,7 +499,7 @@ jobs:
                               delay(1500)
                           }
                           setStatus("All ${config.accountCount} account(s) finished!")
-                      } catch (ce: CancellationException) {
+                      } catch (_: CancellationException) {
                           AutomationState.updateStatus("Automation stopped")
                       } catch (e: Throwable) {
                           AutomationState.updateStatus("Error: ${e.message ?: e::class.java.simpleName}")
@@ -522,9 +524,9 @@ jobs:
               }
 
               private suspend fun runSingleAccount(acctNum: Int, cfg: AutomationConfig) {
-                  setStatus("Acct $acctNum: Opening DuckDuckGo")
+                  setStatus("Acct $acctNum: Fresh DuckDuckGo")
                   val (email, name) = stepDuckDuckGo(cfg.duckPackage)
-                  setStatus("Acct $acctNum: Got $email")
+                  setStatus("Acct $acctNum: $email")
 
                   setStatus("Acct $acctNum: Opening Account $acctNum")
                   stepClaudeEnterEmail(cfg.claudePackage, acctNum, email)
@@ -539,294 +541,400 @@ jobs:
               }
 
               // ------------------------------------------------------------------
-              // STEP 1: DuckDuckGo - Generate Private Duck Address & Close Recents
+              // STEP 1: DuckDuckGo - Close if open, launch fresh, wait calmly,
+              //         ignore existing emails, click Generate, copy NEW email, close.
               // ------------------------------------------------------------------
               private suspend fun stepDuckDuckGo(duckPkg: String): Pair<String, String> {
+                  AutomationState.log("Closing DuckDuckGo first if open...")
                   launchApp(duckPkg)
-                  delay(2200)
+                  delay(1400)
+                  closeCurrentAppFromRecents()
+                  delay(900)
 
-                  // Capture any existing 3-word @duck.com address so we know when a fresh one appears
-                  val previousEmail = findDuckAddress()
+                  AutomationState.log("Opening DuckDuckGo fresh...")
+                  launchApp(duckPkg)
 
-                  var genBtn = waitForNode(12_000) { n ->
-                      nodeMatchesContains(n, "Generate Private Duck Address")
+                  // Do NOT click or scroll anything; wait calmly for page load
+                  delay(4500)
+
+                  val genBtn = waitForBestNode(16_000) { n ->
+                      val r = boundsOf(n)
+                      isSafeButtonOrTextNode(n, r) &&
+                          nodeTextMatchesContains(n, "Generate Private Duck Address")
+                  } ?: error("Could not find 'Generate Private Duck Address' button")
+
+                  delay(1200)
+
+                  // Overlook any 3-word @duck.com address that already exists BEFORE clicking Generate
+                  val existingBeforeClick = findAllDuckAddresses()
+                  existingBeforeClick.forEach {
+                      ignoredDuckEmails.add(it.lowercase())
+                      AutomationState.log("Ignoring pre-existing Duck address: $it")
                   }
-                  if (genBtn == null) {
-                      scrollDownSmall()
-                      delay(700)
-                      genBtn = waitForNode(6_000) { n ->
-                          nodeMatchesContains(n, "Generate Private Duck Address")
-                      }
-                  }
-                  requireNotNull(genBtn) { "Could not find 'Generate Private Duck Address' button" }
 
-                  clickOrTap(genBtn)
-                  delay(1800)
+                  val freshGenBtn = findBestNode { n ->
+                      val r = boundsOf(n)
+                      isSafeButtonOrTextNode(n, r) &&
+                          nodeTextMatchesContains(n, "Generate Private Duck Address")
+                  } ?: genBtn
 
-                  var newEmail: String? = null
-                  val deadline = System.currentTimeMillis() + 10_000
-                  var retried = false
+                  AutomationState.log("Clicking 'Generate Private Duck Address'...")
+                  clickOrTapNode(freshGenBtn)
+
+                  // Wait patiently for the NEW 3-word @duck.com address to appear after clicking
+                  delay(2500)
+
+                  var generatedEmail: String? = null
+                  val deadline = System.currentTimeMillis() + 14_000
                   while (System.currentTimeMillis() < deadline) {
-                      val found = findDuckAddress()
-                      if (found != null && (found != previousEmail || previousEmail == null)) {
-                          newEmail = found
+                      val candidates = findAllDuckAddresses()
+                      val fresh = candidates.firstOrNull { !ignoredDuckEmails.contains(it.lowercase()) }
+                      if (fresh != null) {
+                          generatedEmail = fresh
                           break
                       }
-                      if (!retried && System.currentTimeMillis() > deadline - 5_000) {
-                          retried = true
-                          findNode { nodeMatchesContains(it, "Generate Private Duck Address") }?.let { clickOrTap(it) }
-                      }
-                      delay(400)
+                      delay(500)
                   }
 
-                  val email = newEmail ?: findDuckAddress()
-                      ?: error("Could not read generated 3-word @duck.com address")
+                  val email = generatedEmail
+                      ?: error("New 3-word @duck.com address did not appear after clicking Generate")
+
+                  ignoredDuckEmails.add(email.lowercase())
                   val name = email.substringBefore("@")
                   copyToClipboard(email)
-                  AutomationState.log("Copied email: $email")
-                  delay(500)
+                  AutomationState.log("Copied NEW Duck address: $email")
+                  delay(700)
 
                   closeCurrentAppFromRecents()
                   return email to name
               }
 
-              private fun findDuckAddress(): String? {
+              private fun findAllDuckAddresses(): List<String> {
+                  val found = LinkedHashSet<String>()
                   for (n in allNodes()) {
-                      val texts = listOfNotNull(
-                          n.text?.toString(),
-                          n.contentDescription?.toString()
-                      )
+                      if (!n.isVisibleToUser) continue
+                      val texts = listOfNotNull(n.text?.toString(), n.contentDescription?.toString())
                       for (t in texts) {
-                          val m = duckRegex.find(t)
-                          if (m != null) {
+                          duckRegex.findAll(t).forEach { m ->
                               val full = m.value
                               if (!full.equals("maklubaten@duck.com", ignoreCase = true)) {
-                                  return full
+                                  found.add(full)
                               }
                           }
                       }
                   }
-                  return null
+                  return found.toList()
               }
 
               // ------------------------------------------------------------------
-              // STEP 2: Claude Profiles - Find Account N, Enter Email, Continue
+              // STEP 2: Claude Profiles - Open Account N, wait for sign-in page,
+              //         write email FIRST, verify it is written, THEN click
+              //         ONLY "Continue with email".
               // ------------------------------------------------------------------
               private suspend fun stepClaudeEnterEmail(claudePkg: String, acctNum: Int, email: String) {
                   launchApp(claudePkg)
-                  delay(1800)
+                  delay(2000)
 
-                  // If we somehow landed inside an already open account screen, go Back to Accounts list
-                  if (findNode { nodeMatchesExact(it, "Accounts") } == null &&
-                      findNode { nodeMatchesExact(it, "Back") } != null
+                  if (findBestNode { nodeTextMatchesExact(it, "Accounts") } == null &&
+                      findBestNode { nodeTextMatchesExact(it, "Back") } != null
                   ) {
-                      findNode { nodeMatchesExact(it, "Back") }?.let { clickOrTap(it) }
-                      delay(1000)
+                      findBestNode { nodeTextMatchesExact(it, "Back") }?.let { clickOrTapNode(it) }
+                      delay(1200)
                   }
 
-                  waitForNode(10_000) {
-                      nodeMatchesExact(it, "Accounts") || nodeMatchesContains(it, "+ Add account")
+                  waitForBestNode(12_000) {
+                      nodeTextMatchesExact(it, "Accounts") || nodeTextMatchesContains(it, "+ Add account")
                   } ?: error("Claude Profiles Accounts list did not open")
 
                   val targetLabel = "Account $acctNum"
                   var targetNode: AccessibilityNodeInfo? = null
                   val (_, screenH) = screenSize()
 
-                  for (attempt in 0 until 25) {
-                      val candidate = findNode { n ->
-                          nodeMatchesExact(n, targetLabel) &&
-                              boundsOf(n).let { it.bottom < (screenH * 0.86f) && it.top > 0 }
+                  for (attempt in 0 until 28) {
+                      val candidate = findBestNode { n ->
+                          val r = boundsOf(n)
+                          n.isVisibleToUser &&
+                              !r.isEmpty &&
+                              r.top > 0 &&
+                              r.bottom < (screenH * 0.85f) &&
+                              nodeTextMatchesExact(n, targetLabel)
                       }
                       if (candidate != null) {
                           targetNode = candidate
                           break
                       }
                       scrollListDown()
-                      delay(650)
+                      delay(700)
                   }
 
                   if (targetNode == null) {
-                      // If the account doesn't exist yet, tap "+ Add account" until it appears
                       repeat(5) {
                           if (targetNode != null) return@repeat
-                          val addBtn = findNode { nodeMatchesContains(it, "Add account") }
+                          val addBtn = findBestNode { nodeTextMatchesContains(it, "Add account") }
                           if (addBtn != null) {
-                              clickOrTap(addBtn)
-                              delay(600)
+                              clickOrTapNode(addBtn)
+                              delay(700)
                               scrollListDown()
-                              delay(400)
-                              targetNode = findNode { nodeMatchesExact(it, targetLabel) }
+                              delay(500)
+                              targetNode = findBestNode { n ->
+                                  val r = boundsOf(n)
+                                  n.isVisibleToUser && r.bottom < (screenH * 0.85f) && nodeTextMatchesExact(n, targetLabel)
+                              }
                           }
                       }
                   }
 
                   requireNotNull(targetNode) { "Could not find '$targetLabel' in Accounts list" }
-                  clickOrTap(targetNode!!)
-                  delay(2000)
+                  clickOrTapNode(targetNode!!)
+                  delay(2500)
 
-                  // Wait for GeckoView to load Claude sign-in page
-                  val signInLoaded = waitForNode(22_000) { n ->
-                      nodeMatchesContains(n, "Enter your email") ||
-                          nodeMatchesContains(n, "Continue with email") ||
-                          nodeMatchesContains(n, "Continue with Google")
-                  }
-                  requireNotNull(signInLoaded) { "Claude sign-in page did not load" }
-                  delay(800)
+                  waitForBestNode(25_000) { n ->
+                      n.isVisibleToUser && (
+                          nodeTextMatchesContains(n, "Enter your email") ||
+                              nodeTextMatchesExact(n, "Continue with email") ||
+                              nodeTextMatchesContains(n, "The AI for problem solvers")
+                          )
+                  } ?: error("Claude sign-in page did not load")
 
-                  // Scroll down slightly if "Enter your email" is below the screen
-                  var emailField = findEmailInputNode()
-                  if (emailField == null || boundsOf(emailField).bottom > screenH * 0.88f) {
+                  delay(1800)
+
+                  var emailField = findEmailFieldNode()
+                  if (emailField == null || boundsOf(emailField).bottom > screenH * 0.85f) {
+                      AutomationState.log("Scrolling slightly to bring email field into view")
                       scrollDownSmall()
-                      delay(700)
-                      emailField = findEmailInputNode()
+                      delay(1000)
+                      emailField = findEmailFieldNode()
                   }
-                  requireNotNull(emailField) { "Could not find 'Enter your email' input" }
+                  requireNotNull(emailField) { "Could not find 'Enter your email' input field" }
 
-                  enterTextIntoNode(emailField, email)
-                  delay(600)
+                  var emailEntered = false
+                  for (attempt in 1..2) {
+                      val freshField = findEmailFieldNode() ?: emailField
+                      val fr = boundsOf(freshField)
+                      AutomationState.log("Entering email (attempt $attempt) at bounds $fr")
 
-                  var continueEmailBtn = findNode { nodeMatchesContains(it, "Continue with email") }
+                      tap(fr.centerX().toFloat(), fr.centerY().toFloat())
+                      delay(800)
+
+                      val targetInput = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                          ?: findEmailFieldNode()
+                          ?: freshField
+
+                      val args = Bundle().apply {
+                          putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, email)
+                      }
+                      targetInput.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                      delay(500)
+
+                      if (!isTextVisibleOnScreen(email.substringBefore("@"))) {
+                          copyToClipboard(email)
+                          delay(250)
+                          val focusedNow = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: targetInput
+                          focusedNow.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                          delay(600)
+                      }
+
+                      if (isTextVisibleOnScreen(email.substringBefore("@"))) {
+                          emailEntered = true
+                          break
+                      }
+                      delay(600)
+                  }
+
+                  if (!emailEntered) {
+                      error("Failed to write email into 'Enter your email' field; aborting before clicking Continue")
+                  }
+                  AutomationState.log("Verified email entered in field: $email")
+
+                  dismissKeyboardIfOpen()
+
+                  var continueEmailBtn = findExactContinueWithEmailButton()
                   if (continueEmailBtn == null || boundsOf(continueEmailBtn).bottom > screenH * 0.90f) {
                       scrollDownSmall()
-                      delay(600)
-                      continueEmailBtn = findNode { nodeMatchesContains(it, "Continue with email") }
+                      delay(1000)
+                      continueEmailBtn = findExactContinueWithEmailButton()
                   }
-                  requireNotNull(continueEmailBtn) { "Could not find 'Continue with email' button" }
+                  requireNotNull(continueEmailBtn) { "Could not find exact 'Continue with email' button" }
 
-                  clickOrTap(continueEmailBtn)
+                  val btnRect = boundsOf(continueEmailBtn)
+                  AutomationState.log("Clicking 'Continue with email' at $btnRect")
+                  tap(btnRect.centerX().toFloat(), btnRect.centerY().toFloat())
 
-                  // Wait until Claude advances to the email verification / magic link sent screen
-                  val sent = waitForNode(18_000) { n ->
-                      nodeMatchesContains(n, "Enter verification code") ||
-                          nodeMatchesContains(n, "Verify email address") ||
-                          nodeMatchesContains(n, "Check your email")
+                  val sent = waitForBestNode(20_000) { n ->
+                      n.isVisibleToUser && (
+                          nodeTextMatchesContains(n, "Enter verification code") ||
+                              nodeTextMatchesContains(n, "Verify email address") ||
+                              nodeTextMatchesContains(n, "Check your email")
+                          )
                   }
                   if (sent == null) {
-                      AutomationState.log("Verification screen not detected explicitly; continuing after wait")
+                      AutomationState.log("Verification prompt not detected explicitly; waiting 4s before Gmail")
                       delay(4000)
                   } else {
+                      AutomationState.log("Email sent screen detected")
                       delay(1500)
                   }
               }
 
-              private fun findEmailInputNode(): AccessibilityNodeInfo? {
-                  return findNode { n ->
-                      nodeMatchesContains(n, "Enter your email") ||
-                          (n.className?.toString()?.contains("EditText") == true && n.isVisibleToUser)
+              private fun findEmailFieldNode(): AccessibilityNodeInfo? {
+                  val (screenW, screenH) = screenSize()
+                  return findBestNode { n ->
+                      if (!n.isVisibleToUser) return@findBestNode false
+                      val r = boundsOf(n)
+                      if (!isReasonableControlRect(r, screenW, screenH)) return@findBestNode false
+                      val allText = combinedNodeText(n)
+                      if (allText.contains("Google", ignoreCase = true) ||
+                          allText.contains("Apple", ignoreCase = true) ||
+                          allText.contains("Download", ignoreCase = true) ||
+                          allText.contains("Continue with email", ignoreCase = true)
+                      ) {
+                          return@findBestNode false
+                      }
+                      val hint = n.hintText?.toString() ?: ""
+                      val txt = n.text?.toString() ?: ""
+                      val desc = n.contentDescription?.toString() ?: ""
+                      hint.contains("Enter your email", ignoreCase = true) ||
+                          txt.contains("Enter your email", ignoreCase = true) ||
+                          desc.contains("Enter your email", ignoreCase = true) ||
+                          (n.isEditable && n.className?.toString()?.contains("EditText") == true)
+                  }
+              }
+
+              private fun findExactContinueWithEmailButton(): AccessibilityNodeInfo? {
+                  val (screenW, screenH) = screenSize()
+                  return findBestNode { n ->
+                      if (!n.isVisibleToUser) return@findBestNode false
+                      val r = boundsOf(n)
+                      if (!isReasonableControlRect(r, screenW, screenH)) return@findBestNode false
+                      val t = n.text?.toString()?.trim() ?: ""
+                      val d = n.contentDescription?.toString()?.trim() ?: ""
+                      val matches = t.equals("Continue with email", ignoreCase = true) ||
+                          d.equals("Continue with email", ignoreCase = true)
+                      matches &&
+                          !t.contains("Google", ignoreCase = true) &&
+                          !t.contains("Apple", ignoreCase = true)
                   }
               }
 
               // ------------------------------------------------------------------
-              // STEP 3: Gmail - Open Latest Anthropic Email, Copy Sign-In URL, Close
+              // STEP 3: Gmail - Open latest Anthropic email, copy Sign-In link, close
               // ------------------------------------------------------------------
               private suspend fun stepGmailCopyMagicLink(gmailPkg: String) {
-                  // Wait briefly for Anthropic email delivery before opening Gmail
                   delay(3500)
                   launchApp(gmailPkg)
-                  delay(2200)
+                  delay(2400)
 
-                  // If Gmail opened on a previous email detail screen, go back to inbox
-                  if (findNode { nodeMatchesContains(it, "Search in mail") } == null) {
+                  if (findBestNode { nodeTextMatchesContains(it, "Search in mail") } == null) {
                       performGlobalAction(GLOBAL_ACTION_BACK)
                       delay(1200)
                   }
 
-                  waitForNode(12_000) { n ->
-                      nodeMatchesContains(n, "Search in mail") || nodeMatchesExact(n, "Primary")
+                  waitForBestNode(12_000) { n ->
+                      nodeTextMatchesContains(n, "Search in mail") || nodeTextMatchesExact(n, "Primary")
                   } ?: error("Gmail inbox did not appear")
 
-                  // Pull-to-refresh to ensure the newest email is at the top
                   pullToRefresh()
-                  delay(3200)
+                  delay(3500)
 
                   val (_, screenH) = screenSize()
-                  val topEmailNode = waitForNode(12_000) { n ->
+                  waitForBestNode(12_000) { n ->
                       val r = boundsOf(n)
-                      r.top > (screenH * 0.14f) &&
+                      n.isVisibleToUser &&
+                          r.top > (screenH * 0.14f) &&
                           r.bottom < (screenH * 0.88f) &&
-                          (nodeMatchesContains(n, "Anthropic") || nodeMatchesContains(n, "Your secure link to Claude"))
-                  }
-                  requireNotNull(topEmailNode) { "Could not find Anthropic email in Gmail" }
+                          (nodeTextMatchesContains(n, "Anthropic") || nodeTextMatchesContains(n, "Your secure link to Claude"))
+                  } ?: error("Could not find Anthropic email in Gmail")
 
-                  // Pick the topmost Anthropic row just in case
                   val topmost = allNodes()
                       .filter { n ->
                           val r = boundsOf(n)
-                          r.top > (screenH * 0.14f) &&
+                          n.isVisibleToUser &&
+                              !r.isEmpty &&
+                              r.top > (screenH * 0.14f) &&
                               r.bottom < (screenH * 0.88f) &&
-                              (nodeMatchesContains(n, "Anthropic") || nodeMatchesContains(n, "Your secure link to Claude"))
+                              (nodeTextMatchesContains(n, "Anthropic") || nodeTextMatchesContains(n, "Your secure link to Claude"))
                       }
-                      .minByOrNull { boundsOf(it).top } ?: topEmailNode
+                      .minByOrNull { boundsOf(it).top }
+                      ?: error("Could not select top Anthropic email")
 
-                  clickOrTap(topmost)
-                  delay(2200)
+                  clickOrTapNode(topmost)
+                  delay(2400)
 
-                  var signInBtn = waitForNode(10_000) { n -> isGmailSignInButton(n) }
+                  var signInBtn = waitForBestNode(10_000) { n -> isGmailSignInButton(n) }
                   if (signInBtn == null || boundsOf(signInBtn).bottom > screenH * 0.86f) {
                       scrollDownSmall()
-                      delay(800)
-                      signInBtn = waitForNode(5_000) { n -> isGmailSignInButton(n) }
+                      delay(900)
+                      signInBtn = waitForBestNode(5_000) { n -> isGmailSignInButton(n) }
                   }
                   requireNotNull(signInBtn) { "Could not find 'Sign in' button inside Gmail email" }
 
                   val rect = boundsOf(signInBtn)
-                  longPress(rect.centerX().toFloat(), rect.centerY().toFloat(), 900L)
+                  longPress(rect.centerX().toFloat(), rect.centerY().toFloat(), 950L)
                   delay(1200)
 
-                  val copyMenu = waitForNode(6_000) { n ->
-                      nodeMatchesContains(n, "Copy URL") ||
-                          nodeMatchesContains(n, "Copy link address") ||
-                          nodeMatchesContains(n, "Copy link")
-                  }
-                  requireNotNull(copyMenu) { "Context menu 'Copy URL / Copy link' did not appear" }
+                  val copyMenu = waitForBestNode(6_000) { n ->
+                      n.isVisibleToUser && (
+                          nodeTextMatchesContains(n, "Copy URL") ||
+                              nodeTextMatchesContains(n, "Copy link address") ||
+                              nodeTextMatchesContains(n, "Copy link")
+                          )
+                  } ?: error("Context menu 'Copy URL / Copy link' did not appear")
 
-                  clickOrTap(copyMenu)
+                  clickOrTapNode(copyMenu)
                   delay(800)
 
                   closeCurrentAppFromRecents()
               }
 
               private fun isGmailSignInButton(n: AccessibilityNodeInfo): Boolean {
+                  if (!n.isVisibleToUser) return false
+                  val r = boundsOf(n)
+                  val (screenW, screenH) = screenSize()
+                  if (!isReasonableControlRect(r, screenW, screenH)) return false
                   val t = n.text?.toString()?.trim() ?: ""
                   val d = n.contentDescription?.toString()?.trim() ?: ""
                   val matchText = t.equals("Sign in", ignoreCase = true) || d.equals("Sign in", ignoreCase = true)
-                  return matchText && n.isVisibleToUser && !t.contains("Claude", ignoreCase = true)
+                  return matchText && !t.contains("Claude", ignoreCase = true)
               }
 
               // ------------------------------------------------------------------
-              // STEP 4: Claude Profiles - Paste Link & Complete Onboarding
+              // STEP 4: Claude Profiles - Paste link & finish onboarding cleanly
               // ------------------------------------------------------------------
               private suspend fun stepClaudeFinishSignup(claudePkg: String, profileName: String) {
                   launchApp(claudePkg)
-                  delay(1800)
+                  delay(2000)
 
-                  val pasteLinkBtn = waitForNode(12_000) { nodeMatchesExact(it, "Paste link") }
-                      ?: error("Could not find 'Paste link' button in Claude Profiles")
-                  clickOrTap(pasteLinkBtn)
+                  val pasteLinkBtn = waitForBestNode(12_000) { n ->
+                      n.isVisibleToUser && nodeTextMatchesExact(n, "Paste link")
+                  } ?: error("Could not find 'Paste link' button in Claude Profiles")
+                  clickOrTapNode(pasteLinkBtn)
                   delay(900)
 
-                  val pasteFromClip = waitForNode(6_000) { nodeMatchesContains(it, "Paste from clipboard") }
-                      ?: error("Could not find 'Paste from clipboard' in dialog")
-                  clickOrTap(pasteFromClip)
+                  val pasteFromClip = waitForBestNode(6_000) { n ->
+                      n.isVisibleToUser && nodeTextMatchesContains(n, "Paste from clipboard")
+                  } ?: error("Could not find 'Paste from clipboard' in dialog")
+                  clickOrTapNode(pasteFromClip)
                   delay(600)
 
-                  val openBtn = waitForNode(4_000) { nodeMatchesExact(it, "Open") }
-                      ?: error("Could not find 'Open' button in dialog")
-                  clickOrTap(openBtn)
-                  delay(2500)
+                  val openBtn = waitForBestNode(4_000) { n ->
+                      n.isVisibleToUser && nodeTextMatchesExact(n, "Open")
+                  } ?: error("Could not find 'Open' button in dialog")
+                  clickOrTapNode(openBtn)
+                  delay(3000)
 
-                  // State-driven onboarding loop
-                  val deadline = System.currentTimeMillis() + 95_000
+                  val deadline = System.currentTimeMillis() + 100_000
                   var lastActionAt = System.currentTimeMillis()
                   var nameEntered = false
-                  val (_, screenH) = screenSize()
+                  val (screenW, screenH) = screenSize()
 
                   while (System.currentTimeMillis() < deadline) {
-                      // 1. Check completion
-                      if (findNode {
-                              nodeMatchesContains(it, "How can I help you today") ||
-                                  nodeMatchesContains(it, "Let’s noodle") ||
-                                  nodeMatchesContains(it, "Let's noodle")
+                      // 1. Chat home screen reached -> done!
+                      if (findBestNode { n ->
+                              n.isVisibleToUser && (
+                                  nodeTextMatchesContains(n, "How can I help you today") ||
+                                      nodeTextMatchesContains(n, "Let’s noodle") ||
+                                      nodeTextMatchesContains(n, "Let's noodle")
+                                  )
                           } != null
                       ) {
                           delay(1500)
@@ -835,118 +943,156 @@ jobs:
                       }
 
                       // 2. "What kind of work do you do?" -> "Set up later"
-                      val setupLater = findNode { nodeMatchesExact(it, "Set up later") }
+                      val setupLater = findBestNode { n ->
+                          n.isVisibleToUser &&
+                              isReasonableControlRect(boundsOf(n), screenW, screenH) &&
+                              nodeTextMatchesExact(n, "Set up later")
+                      }
                       if (setupLater != null) {
-                          clickOrTap(setupLater)
-                          lastActionAt = System.currentTimeMillis()
-                          delay(2000)
-                          continue
-                      }
-
-                      // 3. "What's your name?" -> enter 3-word prefix & Continue
-                      val namePrompt = findNode {
-                          nodeMatchesContains(it, "What’s your name") ||
-                              nodeMatchesContains(it, "What's your name") ||
-                              nodeMatchesContains(it, "Enter your name")
-                      }
-                      if (namePrompt != null && !nameEntered) {
-                          val nameInput = findNode { n ->
-                              nodeMatchesContains(n, "Enter your name") ||
-                                  (n.className?.toString()?.contains("EditText") == true && n.isVisibleToUser)
-                          }
-                          if (nameInput != null) {
-                              enterTextIntoNode(nameInput, profileName)
-                              nameEntered = true
-                              delay(600)
-                              val contBtn = findNode { nodeMatchesExact(it, "Continue") }
-                              if (contBtn != null) {
-                                  clickOrTap(contBtn)
-                              }
-                              lastActionAt = System.currentTimeMillis()
-                              delay(2200)
-                              continue
-                          }
-                      }
-
-                      // 4. "Before your first chat" -> "Continue"
-                      val beforeChat = findNode { nodeMatchesContains(it, "Before your first chat") }
-                      if (beforeChat != null) {
-                          var contBtn = findNode { nodeMatchesExact(it, "Continue") }
-                          if (contBtn == null || boundsOf(contBtn).bottom > screenH * 0.90f) {
-                              scrollDownSmall()
-                              delay(600)
-                              contBtn = findNode { nodeMatchesExact(it, "Continue") }
-                          }
-                          if (contBtn != null) {
-                              clickOrTap(contBtn)
-                              lastActionAt = System.currentTimeMillis()
-                              delay(2200)
-                              continue
-                          }
-                      }
-
-                      // 5. "Do more with Claude in the app" -> "Skip"
-                      val skipBtn = findNode { nodeMatchesExact(it, "Skip") }
-                      if (skipBtn != null) {
-                          if (boundsOf(skipBtn).bottom > screenH * 0.90f) {
-                              scrollDownSmall()
-                              delay(500)
-                          }
-                          findNode { nodeMatchesExact(it, "Skip") }?.let { clickOrTap(it) }
+                          clickOrTapNode(setupLater)
                           lastActionAt = System.currentTimeMillis()
                           delay(2200)
                           continue
+                      }
+
+                      // 3. "What's your name?" -> enter 3-word prefix, verify, dismiss keyboard, tap Continue
+                      val namePrompt = findBestNode { n ->
+                          n.isVisibleToUser && (
+                              nodeTextMatchesContains(n, "What’s your name") ||
+                                  nodeTextMatchesContains(n, "What's your name") ||
+                                  nodeTextMatchesContains(n, "Enter your name")
+                              )
+                      }
+                      if (namePrompt != null && !nameEntered) {
+                          val nameInput = findNameFieldNode()
+                          if (nameInput != null) {
+                              val nr = boundsOf(nameInput)
+                              tap(nr.centerX().toFloat(), nr.centerY().toFloat())
+                              delay(700)
+
+                              val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: nameInput
+                              val args = Bundle().apply {
+                                  putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, profileName)
+                              }
+                              focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                              delay(500)
+
+                              if (!isTextVisibleOnScreen(profileName)) {
+                                  copyToClipboard(profileName)
+                                  delay(250)
+                                  val focusedNow = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: focused
+                                  focusedNow.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                                  delay(500)
+                              }
+
+                              if (isTextVisibleOnScreen(profileName)) {
+                                  nameEntered = true
+                                  dismissKeyboardIfOpen()
+                                  val contBtn = findExactContinueButton()
+                                  if (contBtn != null) {
+                                      clickOrTapNode(contBtn)
+                                  }
+                                  lastActionAt = System.currentTimeMillis()
+                                  delay(2200)
+                                  continue
+                              }
+                          }
+                      }
+
+                      // 4. "Before your first chat" -> exact "Continue"
+                      if (findBestNode { n -> n.isVisibleToUser && nodeTextMatchesContains(n, "Before your first chat") } != null) {
+                          var contBtn = findExactContinueButton()
+                          if (contBtn == null || boundsOf(contBtn).bottom > screenH * 0.90f) {
+                              scrollDownSmall()
+                              delay(800)
+                              contBtn = findExactContinueButton()
+                          }
+                          if (contBtn != null) {
+                              clickOrTapNode(contBtn)
+                              lastActionAt = System.currentTimeMillis()
+                              delay(2200)
+                              continue
+                          }
+                      }
+
+                      // 5. "Do more with Claude in the app" -> exact "Skip" (never "Get the app")
+                      if (findBestNode { n -> n.isVisibleToUser && nodeTextMatchesContains(n, "Do more with Claude") } != null ||
+                          findExactButton("Skip") != null
+                      ) {
+                          var skipBtn = findExactButton("Skip")
+                          if (skipBtn == null || boundsOf(skipBtn).bottom > screenH * 0.90f) {
+                              scrollDownSmall()
+                              delay(700)
+                              skipBtn = findExactButton("Skip")
+                          }
+                          if (skipBtn != null) {
+                              clickOrTapNode(skipBtn)
+                              lastActionAt = System.currentTimeMillis()
+                              delay(2200)
+                              continue
+                          }
                       }
 
                       // 6. "Plans that grow with you" -> "Use Claude for free"
-                      val freeBtn = findNode { nodeMatchesContains(it, "Use Claude for free") }
+                      val freeBtn = findExactButton("Use Claude for free")
                       if (freeBtn != null) {
                           if (boundsOf(freeBtn).bottom > screenH * 0.90f) {
                               scrollDownSmall()
-                              delay(500)
+                              delay(700)
                           }
-                          findNode { nodeMatchesContains(it, "Use Claude for free") }?.let { clickOrTap(it) }
+                          findExactButton("Use Claude for free")?.let { clickOrTapNode(it) }
                           lastActionAt = System.currentTimeMillis()
                           delay(2200)
                           continue
                       }
 
-                      // 7. "Let's create your account" -> ensure terms checked & tap "Create account"
-                      val createBtn = findNode { nodeMatchesExact(it, "Create account") }
+                      // 7. "Let's create your account" -> check ONLY the FIRST checkbox (Consumer Terms) if unchecked, then tap "Create account"
+                      val createBtn = findExactButton("Create account")
                       if (createBtn != null) {
-                          val uncheckedTerms = findNode { n ->
-                              n.isCheckable && !n.isChecked && boundsOf(n).top < boundsOf(createBtn).top
+                          val createTop = boundsOf(createBtn).top
+                          val promoTextNode = findBestNode { n ->
+                              n.isVisibleToUser && nodeTextMatchesContains(n, "Subscribe to occasional")
                           }
-                          // Only check the first checkbox (Consumer Terms) if unchecked
-                          if (uncheckedTerms != null &&
-                              findNode { nodeMatchesContains(it, "Consumer Terms") } != null
-                          ) {
-                              clickOrTap(uncheckedTerms)
-                              delay(400)
+                          val maxTopForFirstCheckbox = promoTextNode?.let { boundsOf(it).top } ?: createTop
+
+                          val firstCheckbox = allNodes()
+                              .filter { n ->
+                                  val r = boundsOf(n)
+                                  n.isVisibleToUser &&
+                                      !r.isEmpty &&
+                                      (n.isCheckable || n.className?.toString()?.contains("CheckBox", ignoreCase = true) == true) &&
+                                      r.bottom <= createTop &&
+                                      r.top < maxTopForFirstCheckbox
+                              }
+                              .minByOrNull { boundsOf(it).top }
+
+                          if (firstCheckbox != null && !firstCheckbox.isChecked) {
+                              AutomationState.log("Checking first checkbox (Consumer Terms)...")
+                              clickOrTapNode(firstCheckbox)
+                              delay(600)
                           }
+
                           if (boundsOf(createBtn).bottom > screenH * 0.90f) {
                               scrollDownSmall()
-                              delay(500)
+                              delay(700)
                           }
-                          findNode { nodeMatchesExact(it, "Create account") }?.let { clickOrTap(it) }
+                          findExactButton("Create account")?.let { clickOrTapNode(it) }
                           lastActionAt = System.currentTimeMillis()
-                          delay(2500)
+                          delay(2600)
                           continue
                       }
 
-                      // Generic fallback if a Continue button is present after name was entered
                       if (nameEntered) {
-                          val contBtn = findNode { nodeMatchesExact(it, "Continue") }
+                          val contBtn = findExactContinueButton()
                           if (contBtn != null && contBtn.isEnabled) {
-                              clickOrTap(contBtn)
+                              clickOrTapNode(contBtn)
                               lastActionAt = System.currentTimeMillis()
-                              delay(2000)
+                              delay(2200)
                               continue
                           }
                       }
 
-                      // If nothing matched for 6 seconds, try a small scroll down in case a button is offscreen
-                      if (System.currentTimeMillis() - lastActionAt > 6_000) {
+                      if (System.currentTimeMillis() - lastActionAt > 6_500) {
                           scrollDownSmall()
                           lastActionAt = System.currentTimeMillis()
                       }
@@ -956,8 +1102,36 @@ jobs:
                   error("Timed out waiting for Claude chat home screen")
               }
 
+              private fun findNameFieldNode(): AccessibilityNodeInfo? {
+                  val (screenW, screenH) = screenSize()
+                  return findBestNode { n ->
+                      if (!n.isVisibleToUser) return@findBestNode false
+                      val r = boundsOf(n)
+                      if (!isReasonableControlRect(r, screenW, screenH)) return@findBestNode false
+                      val allText = combinedNodeText(n)
+                      if (allText.equals("Continue", ignoreCase = true)) return@findBestNode false
+                      val hint = n.hintText?.toString() ?: ""
+                      val txt = n.text?.toString() ?: ""
+                      hint.contains("Enter your name", ignoreCase = true) ||
+                          txt.contains("Enter your name", ignoreCase = true) ||
+                          (n.isEditable && n.className?.toString()?.contains("EditText") == true)
+                  }
+              }
+
+              private fun findExactContinueButton(): AccessibilityNodeInfo? = findExactButton("Continue")
+
+              private fun findExactButton(label: String): AccessibilityNodeInfo? {
+                  val (screenW, screenH) = screenSize()
+                  return findBestNode { n ->
+                      if (!n.isVisibleToUser) return@findBestNode false
+                      val r = boundsOf(n)
+                      isReasonableControlRect(r, screenW, screenH) &&
+                          nodeTextMatchesExact(n, label)
+                  }
+              }
+
               // ------------------------------------------------------------------
-              // Helpers: App launching, Recents closing, Gestures, Node queries
+              // Helpers: App launch, Recents close, Keyboard, Gestures, Queries
               // ------------------------------------------------------------------
               private fun launchApp(pkg: String) {
                   val intent = packageManager.getLaunchIntentForPackage(pkg)
@@ -968,13 +1142,33 @@ jobs:
 
               private suspend fun closeCurrentAppFromRecents() {
                   performGlobalAction(GLOBAL_ACTION_RECENTS)
-                  delay(1000)
+                  delay(1050)
                   val (w, h) = screenSize()
-                  // Swipe the active centered app card upward to dismiss it from Recents
                   swipe(w * 0.5f, h * 0.58f, w * 0.5f, h * 0.10f, 280L)
-                  delay(750)
+                  delay(800)
                   performGlobalAction(GLOBAL_ACTION_HOME)
                   delay(500)
+              }
+
+              private fun isKeyboardOpen(): Boolean {
+                  return try {
+                      windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
+                  } catch (_: Throwable) {
+                      false
+                  }
+              }
+
+              private suspend fun dismissKeyboardIfOpen() {
+                  if (isKeyboardOpen()) {
+                      performGlobalAction(GLOBAL_ACTION_BACK)
+                      delay(900)
+                  }
+              }
+
+              private fun isTextVisibleOnScreen(substr: String): Boolean {
+                  return allNodes().any { n ->
+                      n.isVisibleToUser && combinedNodeText(n).contains(substr, ignoreCase = true)
+                  }
               }
 
               private fun copyToClipboard(text: String) {
@@ -982,28 +1176,7 @@ jobs:
                   cm.setPrimaryClip(ClipData.newPlainText("automator", text))
               }
 
-              private suspend fun enterTextIntoNode(node: AccessibilityNodeInfo, value: String) {
-                  val r = boundsOf(node)
-                  tap(r.centerX().toFloat(), r.centerY().toFloat())
-                  delay(500)
-
-                  val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: node
-                  val args = Bundle().apply {
-                      putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
-                  }
-                  val setOk = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                  delay(350)
-
-                  val currentText = focused.text?.toString() ?: ""
-                  if (!setOk || !currentText.contains(value)) {
-                      copyToClipboard(value)
-                      delay(200)
-                      focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                      delay(350)
-                  }
-              }
-
-              private suspend fun clickOrTap(node: AccessibilityNodeInfo) {
+              private suspend fun clickOrTapNode(node: AccessibilityNodeInfo) {
                   val className = node.className?.toString() ?: ""
                   val isWebOrCustom = className.contains("View") && !className.contains("TextView")
                   if (!isWebOrCustom) {
@@ -1018,13 +1191,14 @@ jobs:
                       }
                   }
                   val r = boundsOf(node)
-                  if (!r.isEmpty) {
+                  val (screenW, screenH) = screenSize()
+                  if (!r.isEmpty && r.centerX() in 1 until screenW && r.centerY() in 1 until screenH) {
                       tap(r.centerX().toFloat(), r.centerY().toFloat())
                   }
               }
 
               private suspend fun scrollListDown() {
-                  val scrollable = findNode { it.isScrollable && it.isVisibleToUser }
+                  val scrollable = findBestNode { it.isScrollable && it.isVisibleToUser }
                   if (scrollable != null && scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
                       return
                   }
@@ -1034,7 +1208,7 @@ jobs:
 
               private suspend fun scrollDownSmall() {
                   val (w, h) = screenSize()
-                  swipe(w * 0.5f, h * 0.70f, w * 0.5f, h * 0.40f, 320L)
+                  swipe(w * 0.5f, h * 0.68f, w * 0.5f, h * 0.40f, 320L)
               }
 
               private suspend fun pullToRefresh() {
@@ -1053,12 +1227,25 @@ jobs:
                   return r
               }
 
+              private fun isReasonableControlRect(r: Rect, screenW: Int, screenH: Int): Boolean {
+                  if (r.isEmpty) return false
+                  if (r.width() < 8 || r.height() < 8) return false
+                  if (r.width() > (screenW * 0.96f) && r.height() > (screenH * 0.30f)) return false
+                  if (r.centerX() <= 0 || r.centerX() >= screenW) return false
+                  if (r.centerY() <= 0 || r.centerY() >= screenH) return false
+                  return true
+              }
+
               private fun allNodes(): List<AccessibilityNodeInfo> {
                   val out = ArrayList<AccessibilityNodeInfo>()
                   val roots = LinkedHashSet<AccessibilityNodeInfo>()
                   rootInActiveWindow?.let { roots.add(it) }
                   try {
-                      windows?.forEach { w -> w.root?.let { roots.add(it) } }
+                      windows?.forEach { w ->
+                          if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                              w.root?.let { roots.add(it) }
+                          }
+                      }
                   } catch (_: Throwable) {
                   }
                   fun walk(n: AccessibilityNodeInfo) {
@@ -1071,24 +1258,42 @@ jobs:
                   return out
               }
 
-              private fun findNode(predicate: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
-                  return allNodes().firstOrNull(predicate)
+              private fun findBestNode(predicate: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+                  return allNodes()
+                      .filter(predicate)
+                      .minByOrNull { n ->
+                          val r = boundsOf(n)
+                          if (r.isEmpty) Int.MAX_VALUE else (r.width() * r.height())
+                      }
               }
 
-              private suspend fun waitForNode(
+              private suspend fun waitForBestNode(
                   timeoutMs: Long,
                   predicate: (AccessibilityNodeInfo) -> Boolean
               ): AccessibilityNodeInfo? {
                   val end = System.currentTimeMillis() + timeoutMs
                   while (System.currentTimeMillis() < end) {
-                      val n = findNode(predicate)
+                      val n = findBestNode(predicate)
                       if (n != null) return n
                       delay(400)
                   }
                   return null
               }
 
-              private fun nodeMatchesExact(n: AccessibilityNodeInfo, target: String): Boolean {
+              private fun isSafeButtonOrTextNode(n: AccessibilityNodeInfo, r: Rect): Boolean {
+                  val (screenW, screenH) = screenSize()
+                  return n.isVisibleToUser && isReasonableControlRect(r, screenW, screenH)
+              }
+
+              private fun combinedNodeText(n: AccessibilityNodeInfo): String {
+                  return listOfNotNull(
+                      n.text?.toString(),
+                      n.contentDescription?.toString(),
+                      n.hintText?.toString()
+                  ).joinToString(" ")
+              }
+
+              private fun nodeTextMatchesExact(n: AccessibilityNodeInfo, target: String): Boolean {
                   val t = n.text?.toString()?.trim() ?: ""
                   val d = n.contentDescription?.toString()?.trim() ?: ""
                   val h = n.hintText?.toString()?.trim() ?: ""
@@ -1097,7 +1302,7 @@ jobs:
                       h.equals(target, ignoreCase = true)
               }
 
-              private fun nodeMatchesContains(n: AccessibilityNodeInfo, needle: String): Boolean {
+              private fun nodeTextMatchesContains(n: AccessibilityNodeInfo, needle: String): Boolean {
                   val t = n.text?.toString() ?: ""
                   val d = n.contentDescription?.toString() ?: ""
                   val h = n.hintText?.toString() ?: ""
@@ -1245,7 +1450,7 @@ jobs:
                       .verticalScroll(rememberScrollState()),
                   verticalArrangement = Arrangement.spacedBy(12.dp)
               ) {
-                  Text("Claude Automator", style = MaterialTheme.typography.headlineSmall)
+                  Text("Claude Automator v1.2", style = MaterialTheme.typography.headlineSmall)
 
                   Card(Modifier.fillMaxWidth()) {
                       Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1390,15 +1595,19 @@ jobs:
           }
           EOF_FILE
 
-          keytool -genkeypair -v \
-            -keystore release.keystore \
-            -storepass claudeautomator \
-            -keypass claudeautomator \
-            -alias key \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=ClaudeAutomator,O=Personal,C=US"
+          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > release.keystore
+          else
+            keytool -genkeypair -v \
+              -keystore release.keystore \
+              -storepass claudeautomator \
+              -keypass claudeautomator \
+              -alias key \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=ClaudeAutomator,O=Personal,C=US"
+          fi
 
           echo "sdk.dir=$ANDROID_HOME" > local.properties
 
@@ -1422,6 +1631,6 @@ jobs:
       - name: Publish release (direct .apk download)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: automator-build-${{ github.run_number }}
-          name: Claude Automator build ${{ github.run_number }}
+          tag_name: automator-v1.2-build-${{ github.run_number }}
+          name: Claude Automator v1.2 (build ${{ github.run_number }})
           files: dist/ClaudeAutomator.apk
