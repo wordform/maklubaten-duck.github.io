@@ -81,8 +81,8 @@ jobs:
                   applicationId = "com.personal.claudeautomator"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 3
-                  versionName = "1.2"
+                  versionCode = 4
+                  versionName = "1.3"
               }
 
               signingConfigs {
@@ -359,6 +359,8 @@ jobs:
           import android.graphics.Path
           import android.graphics.PixelFormat
           import android.graphics.Rect
+          import android.net.Uri
+          import android.os.Build
           import android.os.Bundle
           import android.view.Gravity
           import android.view.WindowManager
@@ -381,6 +383,10 @@ jobs:
 
           class AutomationService : AccessibilityService() {
 
+              companion object {
+                  private const val DUCK_AUTOFILL_URL = "https://duckduckgo.com/email/settings/autofill"
+              }
+
               private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
               private var job: Job? = null
 
@@ -395,7 +401,7 @@ jobs:
                   super.onServiceConnected()
                   AutomationState.serviceInstance = this
                   AutomationState.setServiceConnected(true)
-                  AutomationState.log("Accessibility service connected (v1.2)")
+                  AutomationState.log("Accessibility service connected (v1.3)")
                   setupOverlay()
               }
 
@@ -429,7 +435,7 @@ jobs:
                       }
 
                       val tv = TextView(this).apply {
-                          text = "Automator v1.2"
+                          text = "Automator v1.3"
                           setTextColor(Color.WHITE)
                           textSize = 12f
                           maxLines = 2
@@ -541,8 +547,10 @@ jobs:
               }
 
               // ------------------------------------------------------------------
-              // STEP 1: DuckDuckGo - Close if open, launch fresh, wait calmly,
-              //         ignore existing emails, click Generate, copy NEW email, close.
+              // STEP 1: DuckDuckGo - Close if open, launch fresh, open
+              //         https://duckduckgo.com/email/settings/autofill via active
+              //         URL bar (or VIEW intent fallback), wait for page load,
+              //         ignore existing emails, click Generate, copy NEW email.
               // ------------------------------------------------------------------
               private suspend fun stepDuckDuckGo(duckPkg: String): Pair<String, String> {
                   AutomationState.log("Closing DuckDuckGo first if open...")
@@ -553,19 +561,71 @@ jobs:
 
                   AutomationState.log("Opening DuckDuckGo fresh...")
                   launchApp(duckPkg)
+                  delay(2800)
 
-                  // Do NOT click or scroll anything; wait calmly for page load
-                  delay(4500)
-
-                  val genBtn = waitForBestNode(16_000) { n ->
+                  var genBtn = findBestNode { n ->
                       val r = boundsOf(n)
                       isSafeButtonOrTextNode(n, r) &&
                           nodeTextMatchesContains(n, "Generate Private Duck Address")
-                  } ?: error("Could not find 'Generate Private Duck Address' button")
+                  }
 
+                  if (genBtn == null) {
+                      AutomationState.log("Navigating DuckDuckGo URL bar to autofill page...")
+                      val urlInput = findDuckUrlBarNode()
+                      if (urlInput != null) {
+                          val ur = boundsOf(urlInput)
+                          tap(ur.centerX().toFloat(), ur.centerY().toFloat())
+                          delay(500)
+
+                          val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                              ?: findDuckUrlBarNode()
+                              ?: urlInput
+
+                          val args = Bundle().apply {
+                              putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, DUCK_AUTOFILL_URL)
+                          }
+                          val setOk = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                          delay(400)
+                          if (!setOk || !isTextVisibleOnScreen("duckduckgo.com/email/settings/autofill")) {
+                              copyToClipboard(DUCK_AUTOFILL_URL)
+                              delay(200)
+                              (rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: focused)
+                                  .performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                              delay(400)
+                          }
+
+                          submitUrlInput(rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: focused)
+                          delay(4500)
+                      } else {
+                          AutomationState.log("URL bar not found; opening autofill URL via VIEW intent")
+                          launchUrlInApp(duckPkg, DUCK_AUTOFILL_URL)
+                          delay(4500)
+                      }
+
+                      genBtn = waitForBestNode(10_000) { n ->
+                          val r = boundsOf(n)
+                          isSafeButtonOrTextNode(n, r) &&
+                              nodeTextMatchesContains(n, "Generate Private Duck Address")
+                      }
+
+                      // Final fallback via VIEW intent if URL bar submit didn't navigate
+                      if (genBtn == null) {
+                          AutomationState.log("Retrying autofill URL via VIEW intent...")
+                          launchUrlInApp(duckPkg, DUCK_AUTOFILL_URL)
+                          delay(4500)
+                          genBtn = waitForBestNode(12_000) { n ->
+                              val r = boundsOf(n)
+                              isSafeButtonOrTextNode(n, r) &&
+                                  nodeTextMatchesContains(n, "Generate Private Duck Address")
+                          }
+                      }
+                  }
+
+                  requireNotNull(genBtn) { "Could not find 'Generate Private Duck Address' button" }
+
+                  // Wait slightly for any pre-existing address on the page to render
                   delay(1200)
 
-                  // Overlook any 3-word @duck.com address that already exists BEFORE clicking Generate
                   val existingBeforeClick = findAllDuckAddresses()
                   existingBeforeClick.forEach {
                       ignoredDuckEmails.add(it.lowercase())
@@ -581,7 +641,6 @@ jobs:
                   AutomationState.log("Clicking 'Generate Private Duck Address'...")
                   clickOrTapNode(freshGenBtn)
 
-                  // Wait patiently for the NEW 3-word @duck.com address to appear after clicking
                   delay(2500)
 
                   var generatedEmail: String? = null
@@ -607,6 +666,77 @@ jobs:
 
                   closeCurrentAppFromRecents()
                   return email to name
+              }
+
+              private fun findDuckUrlBarNode(): AccessibilityNodeInfo? {
+                  val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                  if (focused != null && focused.isVisibleToUser) {
+                      val r = boundsOf(focused)
+                      val (w, h) = screenSize()
+                      if (isReasonableControlRect(r, w, h)) return focused
+                  }
+                  val (screenW, screenH) = screenSize()
+                  return findBestNode { n ->
+                      if (!n.isVisibleToUser) return@findBestNode false
+                      val r = boundsOf(n)
+                      if (!isReasonableControlRect(r, screenW, screenH)) return@findBestNode false
+                      val cls = n.className?.toString() ?: ""
+                      val viewId = n.viewIdResourceName ?: ""
+                      val txt = combinedNodeText(n)
+                      (cls.contains("EditText", ignoreCase = true) && (n.isEditable || r.top < screenH * 0.45f)) ||
+                          viewId.contains("omnibar", ignoreCase = true) ||
+                          txt.contains("Search or type URL", ignoreCase = true) ||
+                          txt.contains("Search or enter address", ignoreCase = true)
+                  }
+              }
+
+              private suspend fun submitUrlInput(node: AccessibilityNodeInfo) {
+                  var submitted = false
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      try {
+                          submitted = node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                      } catch (_: Throwable) {
+                      }
+                  }
+                  if (!submitted) {
+                      // Look for Go / Search / Enter key inside IME window
+                      val imeGo = findImeSubmitNode()
+                      if (imeGo != null) {
+                          val r = boundsOf(imeGo)
+                          tap(r.centerX().toFloat(), r.centerY().toFloat())
+                      } else if (isKeyboardOpen()) {
+                          // Bottom-right Go/Search key on standard keyboards
+                          val (w, h) = screenSize()
+                          tap(w * 0.91f, h * 0.90f)
+                      }
+                  }
+              }
+
+              private fun findImeSubmitNode(): AccessibilityNodeInfo? {
+                  try {
+                      val imeRoot = windows?.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }?.root
+                          ?: return null
+                      val matches = ArrayList<AccessibilityNodeInfo>()
+                      fun walk(n: AccessibilityNodeInfo) {
+                          val t = combinedNodeText(n).trim()
+                          if (n.isVisibleToUser && (
+                                  t.equals("Go", ignoreCase = true) ||
+                                      t.equals("Search", ignoreCase = true) ||
+                                      t.equals("Enter", ignoreCase = true) ||
+                                      t.equals("Done", ignoreCase = true)
+                                  )
+                          ) {
+                              matches.add(n)
+                          }
+                          for (i in 0 until n.childCount) {
+                              n.getChild(i)?.let { walk(it) }
+                          }
+                      }
+                      walk(imeRoot)
+                      return matches.firstOrNull()
+                  } catch (_: Throwable) {
+                      return null
+                  }
               }
 
               private fun findAllDuckAddresses(): List<String> {
@@ -925,6 +1055,7 @@ jobs:
                   val deadline = System.currentTimeMillis() + 100_000
                   var lastActionAt = System.currentTimeMillis()
                   var nameEntered = false
+                  var termsCheckboxTapped = false
                   val (screenW, screenH) = screenSize()
 
                   while (System.currentTimeMillis() < deadline) {
@@ -1046,7 +1177,8 @@ jobs:
                           continue
                       }
 
-                      // 7. "Let's create your account" -> check ONLY the FIRST checkbox (Consumer Terms) if unchecked, then tap "Create account"
+                      // 7. "Let's create your account" -> ALWAYS check ONLY the FIRST checkbox
+                      //    (18+ & Consumer Terms), NEVER check the 2nd promotional checkbox.
                       val createBtn = findExactButton("Create account")
                       if (createBtn != null) {
                           val createTop = boundsOf(createBtn).top
@@ -1058,18 +1190,44 @@ jobs:
                           val firstCheckbox = allNodes()
                               .filter { n ->
                                   val r = boundsOf(n)
-                                  n.isVisibleToUser &&
-                                      !r.isEmpty &&
-                                      (n.isCheckable || n.className?.toString()?.contains("CheckBox", ignoreCase = true) == true) &&
-                                      r.bottom <= createTop &&
-                                      r.top < maxTopForFirstCheckbox
+                                  (n.isCheckable || n.className?.toString()?.contains("CheckBox", ignoreCase = true) == true) &&
+                                      (r.isEmpty || (r.bottom <= createTop && r.top < maxTopForFirstCheckbox))
                               }
-                              .minByOrNull { boundsOf(it).top }
+                              .minByOrNull { n ->
+                                  val r = boundsOf(n)
+                                  if (r.isEmpty) Int.MAX_VALUE else r.top
+                              }
 
-                          if (firstCheckbox != null && !firstCheckbox.isChecked) {
-                              AutomationState.log("Checking first checkbox (Consumer Terms)...")
-                              clickOrTapNode(firstCheckbox)
-                              delay(600)
+                          if (firstCheckbox != null) {
+                              if (!firstCheckbox.isChecked && !termsCheckboxTapped) {
+                                  AutomationState.log("Checking FIRST checkbox (Terms & 18+)...")
+                                  val r = boundsOf(firstCheckbox)
+                                  if (firstCheckbox.isClickable && firstCheckbox.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                      termsCheckboxTapped = true
+                                  } else if (!r.isEmpty && r.centerX() in 1 until screenW && r.centerY() in 1 until screenH) {
+                                      tap(r.centerX().toFloat(), r.centerY().toFloat())
+                                      termsCheckboxTapped = true
+                                  }
+                                  delay(600)
+                              } else if (firstCheckbox.isChecked) {
+                                  termsCheckboxTapped = true
+                              }
+                          } else if (!termsCheckboxTapped) {
+                              // Fallback if GeckoView doesn't expose isCheckable: tap the checkbox box just left of "I agree to Anthropic"
+                              val agreeNode = findBestNode { n ->
+                                  n.isVisibleToUser && nodeTextMatchesContains(n, "I agree to Anthropic")
+                              }
+                              if (agreeNode != null) {
+                                  val ar = boundsOf(agreeNode)
+                                  if (!ar.isEmpty) {
+                                      val cbX = (ar.left - screenW * 0.045f).coerceAtLeast(screenW * 0.09f)
+                                      val cbY = ar.top + (ar.height() * 0.16f)
+                                      AutomationState.log("Tapping first checkbox area at ($cbX, $cbY)...")
+                                      tap(cbX, cbY)
+                                      termsCheckboxTapped = true
+                                      delay(600)
+                                  }
+                              }
                           }
 
                           if (boundsOf(createBtn).bottom > screenH * 0.90f) {
@@ -1137,6 +1295,14 @@ jobs:
                   val intent = packageManager.getLaunchIntentForPackage(pkg)
                       ?: error("App not installed: $pkg")
                   intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                  startActivity(intent)
+              }
+
+              private fun launchUrlInApp(pkg: String, url: String) {
+                  val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                      setPackage(pkg)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
                   startActivity(intent)
               }
 
@@ -1421,7 +1587,7 @@ jobs:
           @Composable
           fun AutomatorScreen() {
               val ctx = LocalContext.current
-              val initial = remember { AutomationState.loadConfig(ctx) }
+              val initial = remember { Auapkte.loadConfig(ctx) }
 
               val serviceConnected by AutomationState.serviceConnected.collectAsState()
               val isRunning by AutomationState.isRunning.collectAsState()
@@ -1450,7 +1616,7 @@ jobs:
                       .verticalScroll(rememberScrollState()),
                   verticalArrangement = Arrangement.spacedBy(12.dp)
               ) {
-                  Text("Claude Automator v1.2", style = MaterialTheme.typography.headlineSmall)
+                  Text("Claude Automator v1.3", style = MaterialTheme.typography.headlineSmall)
 
                   Card(Modifier.fillMaxWidth()) {
                       Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1631,6 +1797,6 @@ jobs:
       - name: Publish release (direct .apk download)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: automator-v1.2-build-${{ github.run_number }}
-          name: Claude Automator v1.2 (build ${{ github.run_number }})
-          files: dist/ClaudeAutomator.apk
+          tag_name: automator-v1.3-build-${{ github.run_number }}
+          name: Claude Automator v1.3 (build ${{ github.run_number }})
+          files: dist/ClaudeAuClaudeAutomator
