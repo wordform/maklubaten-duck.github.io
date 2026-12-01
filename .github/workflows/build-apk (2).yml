@@ -1,6 +1,7 @@
 name: Build Claude Profiles APK
 
 # Run it from the "Actions" tab -> "Build Claude Profiles APK" -> "Run workflow".
+# v4.2: downloads are saved to the Downloads folder.
 # v4.1: file-pick fix (copies picked files into app cache). Same signing key, so it updates in place.
 # v4.0: uses GeckoView (Firefox's engine) instead of the system WebView.
 # The build downloads the newest GeckoView and falls back to older ones if one fails.
@@ -84,8 +85,8 @@ jobs:
                   applicationId = "com.personal.claudeprofiles"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 14
-                  versionName = "4.1"
+                  versionCode = 15
+                  versionName = "4.2"
                   ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
               }
 
@@ -473,6 +474,86 @@ jobs:
               null
           }
 
+          // Saves a download to the public Downloads folder, off the main thread.
+          fun saveDownload(ctx: Context, response: org.mozilla.geckoview.WebResponse, setStatus: (String?) -> Unit) {
+              val main = android.os.Handler(android.os.Looper.getMainLooper())
+              fun say(msg: String) {
+                  main.post {
+                      setStatus(msg)
+                      android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show()
+                  }
+              }
+              val body = response.body
+              if (body == null) {
+                  say("Download failed: no data received.")
+                  return
+              }
+              val headers = HashMap<String, String>()
+              try { response.headers.forEach { (k, v) -> headers[k.lowercase()] = v } } catch (e: Throwable) { }
+              val uriStr = response.uri
+              Thread {
+                  try {
+                      // file name: Content-Disposition, else the link, else "download"
+                      var name: String? = null
+                      val cd = headers["content-disposition"]
+                      if (cd != null) {
+                          Regex("filename\\*\\s*=\\s*[^']*'[^']*'([^;]+)", RegexOption.IGNORE_CASE).find(cd)?.let {
+                              name = try { java.net.URLDecoder.decode(it.groupValues[1].trim().trim('"'), "UTF-8") } catch (e: Throwable) { null }
+                          }
+                          if (name == null) {
+                              Regex("filename\\s*=\\s*\"?([^\";]+)\"?", RegexOption.IGNORE_CASE).find(cd)?.let {
+                                  name = it.groupValues[1].trim()
+                              }
+                          }
+                      }
+                      if (name.isNullOrBlank()) {
+                          name = try { Uri.parse(uriStr).lastPathSegment } catch (e: Throwable) { null }
+                      }
+                      var fileName = (name ?: "").replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+                      if (fileName.isEmpty() || fileName.length > 100 && !fileName.contains(".")) fileName = "download"
+
+                      var mime = (headers["content-type"] ?: "").substringBefore(";").trim().lowercase()
+                      if (mime.isEmpty() || mime == "application/octet-stream") {
+                          val ext = fileName.substringAfterLast('.', "")
+                          mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.lowercase()) ?: "application/octet-stream"
+                      }
+                      if (!fileName.contains(".")) {
+                          MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.let { fileName = "$fileName.$it" }
+                      }
+
+                      if (android.os.Build.VERSION.SDK_INT >= 29) {
+                          val values = android.content.ContentValues().apply {
+                              put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName)
+                              put(android.provider.MediaStore.Downloads.MIME_TYPE, mime)
+                              put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS)
+                              put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+                          }
+                          val resolver = ctx.contentResolver
+                          val target = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                              ?: throw java.io.IOException("could not create file")
+                          try {
+                              resolver.openOutputStream(target)!!.use { o -> body.use { i -> i.copyTo(o) } }
+                              val done = android.content.ContentValues()
+                              done.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                              resolver.update(target, done, null, null)
+                          } catch (e: Throwable) {
+                              try { resolver.delete(target, null, null) } catch (e2: Throwable) { }
+                              throw e
+                          }
+                      } else {
+                          val dir = ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+                              ?: throw java.io.IOException("no storage")
+                          dir.mkdirs()
+                          java.io.File(dir, fileName).outputStream().use { o -> body.use { i -> i.copyTo(o) } }
+                      }
+                      say("Saved to Downloads: $fileName")
+                  } catch (e: Throwable) {
+                      try { body.close() } catch (e2: Throwable) { }
+                      say("Download failed: " + e.toString())
+                  }
+              }.start()
+          }
+
           class MainActivity : ComponentActivity() {
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -819,6 +900,11 @@ jobs:
                       s.contentDelegate = object : GeckoSession.ContentDelegate {
                           override fun onCrash(session: GeckoSession) {
                               setStatus("The page crashed (low memory?). Tap Back, then open the account again.")
+                          }
+
+                          // Downloads (Claude artifacts, exports...) are saved to the Downloads folder.
+                          override fun onExternalResponse(session: GeckoSession, response: org.mozilla.geckoview.WebResponse) {
+                              saveDownload(ctx.applicationContext, response, setStatus)
                           }
                       }
 
