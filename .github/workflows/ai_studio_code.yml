@@ -1587,7 +1587,7 @@ jobs:
           @Composable
           fun AutomatorScreen() {
               val ctx = LocalContext.current
-              val initial = remember { Auapkte.loadConfig(ctx) }
+              val initial: AutomationConfig = remember { AutomationState.loadConfig(ctx) }
 
               val serviceConnected by AutomationState.serviceConnected.collectAsState()
               val isRunning by AutomationState.isRunning.collectAsState()
@@ -1653,7 +1653,7 @@ jobs:
                   Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                       OutlinedTextField(
                           value = startAccountText,
-                          onValueChange = { startAccountText = it.filter(Char::isDigit) },
+                          onValueChange = { v: String -> startAccountText = v.filter { c -> c.isDigit() } },
                           label = { Text("Start Account #") },
                           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                           singleLine = true,
@@ -1661,7 +1661,7 @@ jobs:
                       )
                       OutlinedTextField(
                           value = countText,
-                          onValueChange = { countText = it.filter(Char::isDigit) },
+                          onValueChange = { v: String -> countText = v.filter { c -> c.isDigit() } },
                           label = { Text("How many") },
                           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                           singleLine = true,
@@ -1679,21 +1679,21 @@ jobs:
                   if (showPackages) {
                       OutlinedTextField(
                           value = duckPkg,
-                          onValueChange = { duckPkg = it.trim() },
+                          onValueChange = { v: String -> duckPkg = v.trim() },
                           label = { Text("DuckDuckGo Package") },
                           singleLine = true,
                           modifier = Modifier.fillMaxWidth()
                       )
                       OutlinedTextField(
                           value = claudePkg,
-                          onValueChange = { claudePkg = it.trim() },
+                          onValueChange = { v: String -> claudePkg = v.trim() },
                           label = { Text("Claude Profiles Package") },
                           singleLine = true,
                           modifier = Modifier.fillMaxWidth()
                       )
                       OutlinedTextField(
                           value = gmailPkg,
-                          onValueChange = { gmailPkg = it.trim() },
+                          onValueChange = { v: String -> gmailPkg = v.trim() },
                           label = { Text("Gmail Package") },
                           singleLine = true,
                           modifier = Modifier.fillMaxWidth()
@@ -1785,7 +1785,7 @@ jobs:
         run: |
           APK="$RUNNER_TEMP/proj/app/build/outputs/apk/release/app-release.apk"
           ls -l "$APK"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | head -5
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK"
           mkdir -p dist
           cp "$APK" dist/ClaudeAutomator.apk
 
@@ -1799,4 +1799,4 @@ jobs:
         with:
           tag_name: automator-v1.3-build-${{ github.run_number }}
           name: Claude Automator v1.3 (build ${{ github.run_number }})
-          files: dist/ClaudeAuClaudeAutomator
+          files: dist/ClaudeAutomator.apk
