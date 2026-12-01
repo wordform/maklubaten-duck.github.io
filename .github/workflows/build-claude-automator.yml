@@ -81,8 +81,8 @@ jobs:
                   applicationId = "com.personal.claudeautomator"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 6
-                  versionName = "1.5"
+                  versionCode = 7
+                  versionName = "1.6"
               }
 
               signingConfigs {
@@ -1059,13 +1059,36 @@ jobs:
                   swipe(w * 0.5f, h * 0.70f, w * 0.5f, h * 0.42f, 350L)
               }
 
+          private fun currentPkg(): String? = rootInActiveWindow?.packageName?.toString()
+
+          private fun isGmailInbox(): Boolean =
+              findBestNode { nodeTextMatchesContains(it, "Search in mail") } != null
+
+          /** Brings Gmail back to the front if anything (e.g. Claude Profiles) stole focus. */
+          private suspend fun ensureAppForeground(pkg: String) {
+              if (currentPkg() == pkg) return
+              AutomationState.log("Gmail lost focus (now ${currentPkg()}); bringing it back")
+              launchApp(pkg)
+              delay(1500)
+          }
+
+          /** BACK only when we are INSIDE an email. At the inbox, BACK would exit Gmail to the previous app. */
+          private suspend fun gmailBackToInbox(pkg: String) {
+              ensureAppForeground(pkg)
+              if (isGmailInbox()) return
+              performGlobalAction(GLOBAL_ACTION_BACK)
+              delay(900)
+              ensureAppForeground(pkg)
+          }
               private suspend fun stepGmailCopyMagicLink(gmailPkg: String, duckEmail: String) {
                   launchApp(gmailPkg)
                   delay(2000)
 
-                  if (findBestNode { nodeTextMatchesContains(it, "Search in mail") } == null) {
-                      performGlobalAction(GLOBAL_ACTION_BACK)
-                      delay(1000)
+                  ensureAppForeground(gmailPkg)
+                  if (!isGmailInbox() && currentPkg() == gmailPkg) {
+                      // Only press BACK if we're inside an email/screen, and wait for the inbox first
+                      delay(1500)
+                      if (!isGmailInbox()) gmailBackToInbox(gmailPkg)
                   }
                   waitForBestNode(12_000) { n ->
                       nodeTextMatchesContains(n, "Search in mail") || nodeTextMatchesExact(n, "Primary")
@@ -1081,6 +1104,7 @@ jobs:
                   var attempt = 0
                   while (System.currentTimeMillis() < deadline) {
                       attempt++
+                      ensureAppForeground(gmailPkg)
                       pullToRefresh()
                       delay(2500)
 
@@ -1093,6 +1117,13 @@ jobs:
 
                       clickOrTapNode(row)
                       delay(1800)
+                      ensureAppForeground(gmailPkg)
+
+                      if (isGmailInbox()) {
+                          AutomationState.log("Email did not open yet (still inbox); retrying...")
+                          delay(1500)
+                          continue
+                      }
 
                       if (isTextVisibleOnScreen(firstWord)) {
                           AutomationState.log("Opened email addressed to $duckEmail")
@@ -1105,7 +1136,7 @@ jobs:
                           break
                       }
                       AutomationState.log("Top email is not for $duckEmail yet; waiting for the new one...")
-                      performGlobalAction(GLOBAL_ACTION_BACK)
+                      gmailBackToInbox(gmailPkg)
                       delay(2500)
                   }
                   if (!opened) error("Email for $duckEmail did not arrive in time")
@@ -1198,7 +1229,7 @@ jobs:
                   val deadline = System.currentTimeMillis() + 100_000
                   var lastActionAt = System.currentTimeMillis()
                   var nameEntered = false
-                  var termsCheckboxTapped = false
+                  termsBlindTapped = false
                   val (screenW, screenH) = screenSize()
 
                   while (System.currentTimeMillis() < deadline) {
@@ -1216,6 +1247,27 @@ jobs:
                           return
                       }
 
+                                // 1b. TERMS SCREEN (any button label): tick ONLY the 1st checkbox, verify it,
+                                //     and only then press "Create account" / "Continue".
+                                if (isTermsScreen()) {
+                                    val ticked = ensureTermsChecked(screenW, screenH)
+                                    if (ticked) {
+                                        val btn = findExactButton("Create account") ?: findExactContinueButton()
+                                        if (btn != null) {
+                                            if (boundsOf(btn).bottom > screenH * 0.90f) {
+                                                scrollDownSmall()
+                                                delay(700)
+                                            }
+                                            (findExactButton("Create account") ?: findExactContinueButton())
+                                                ?.let { clickOrTapNode(it) }
+                                            lastActionAt = System.currentTimeMillis()
+                                            delay(2600)
+                                        }
+                                    } else {
+                                        delay(800)
+                                    }
+                                    continue
+                                }
                       // 2. "What kind of work do you do?" -> "Set up later"
                       val setupLater = findBestNode { n ->
                           n.isVisibleToUser &&
@@ -1320,68 +1372,18 @@ jobs:
                           continue
                       }
 
-                      // 7. "Let's create your account" -> ALWAYS check ONLY the FIRST checkbox
-                      //    (18+ & Consumer Terms), NEVER check the 2nd promotional checkbox.
-                      val createBtn = findExactButton("Create account")
-                      if (createBtn != null) {
-                          val createTop = boundsOf(createBtn).top
-                          val promoTextNode = findBestNode { n ->
-                              n.isVisibleToUser && nodeTextMatchesContains(n, "Subscribe to occasional")
-                          }
-                          val maxTopForFirstCheckbox = promoTextNode?.let { boundsOf(it).top } ?: createTop
-
-                          val firstCheckbox = allNodes()
-                              .filter { n ->
-                                  val r = boundsOf(n)
-                                  (n.isCheckable || n.className?.toString()?.contains("CheckBox", ignoreCase = true) == true) &&
-                                      (r.isEmpty || (r.bottom <= createTop && r.top < maxTopForFirstCheckbox))
-                              }
-                              .minByOrNull { n ->
-                                  val r = boundsOf(n)
-                                  if (r.isEmpty) Int.MAX_VALUE else r.top
-                              }
-
-                          if (firstCheckbox != null) {
-                              if (!firstCheckbox.isChecked && !termsCheckboxTapped) {
-                                  AutomationState.log("Checking FIRST checkbox (Terms & 18+)...")
-                                  val r = boundsOf(firstCheckbox)
-                                  if (firstCheckbox.isClickable && firstCheckbox.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                                      termsCheckboxTapped = true
-                                  } else if (!r.isEmpty && r.centerX() in 1 until screenW && r.centerY() in 1 until screenH) {
-                                      tap(r.centerX().toFloat(), r.centerY().toFloat())
-                                      termsCheckboxTapped = true
-                                  }
-                                  delay(600)
-                              } else if (firstCheckbox.isChecked) {
-                                  termsCheckboxTapped = true
-                              }
-                          } else if (!termsCheckboxTapped) {
-                              val agreeNode = findBestNode { n ->
-                                  n.isVisibleToUser && nodeTextMatchesContains(n, "I agree to Anthropic")
-                              }
-                              if (agreeNode != null) {
-                                  val ar = boundsOf(agreeNode)
-                                  if (!ar.isEmpty) {
-                                      val cbX = (ar.left - screenW * 0.045f).coerceAtLeast(screenW * 0.09f)
-                                      val cbY = ar.top + (ar.height() * 0.16f)
-                                      AutomationState.log("Tapping first checkbox area at ($cbX, $cbY)...")
-                                      tap(cbX, cbY)
-                                      termsCheckboxTapped = true
-                                      delay(600)
-                                  }
-                              }
-                          }
-
-                          if (boundsOf(createBtn).bottom > screenH * 0.90f) {
-                              scrollDownSmall()
-                              delay(700)
-                          }
-                          findExactButton("Create account")?.let { clickOrTapNode(it) }
-                          lastActionAt = System.currentTimeMillis()
-                          delay(2600)
-                          continue
-                      }
-
+                                // 7. Plain "Create account" button (no checkbox on this screen)
+                                val createBtn = findExactButton("Create account")
+                                if (createBtn != null) {
+                                    if (boundsOf(createBtn).bottom > screenH * 0.90f) {
+                                        scrollDownSmall()
+                                        delay(700)
+                                    }
+                                    findExactButton("Create account")?.let { clickOrTapNode(it) }
+                                    lastActionAt = System.currentTimeMillis()
+                                    delay(2600)
+                                    continue
+                                }
                       if (nameEntered) {
                           val contBtn = findExactContinueButton()
                           if (contBtn != null && contBtn.isEnabled) {
@@ -1402,6 +1404,76 @@ jobs:
                   error("Timed out waiting for Claude chat home screen")
               }
 
+          private var termsBlindTapped = false
+
+          private fun isTermsScreen(): Boolean =
+              findBestNode { n -> n.isVisibleToUser && nodeTextMatchesContains(n, "I agree to Anthropic") } != null ||
+                  allNodes().any { n ->
+                      n.isVisibleToUser && !boundsOf(n).isEmpty &&
+                          (n.isCheckable || n.className?.toString()?.contains("CheckBox", ignoreCase = true) == true)
+                  }
+
+          /** Finds the FIRST (Terms & 18+) checkbox only; never the promotional one below it. */
+          private fun findFirstTermsCheckbox(screenH: Int): AccessibilityNodeInfo? {
+              val anchorBtn = findExactButton("Create account") ?: findExactContinueButton()
+              val btnTop = anchorBtn?.let { boundsOf(it).top } ?: screenH
+              val promoTop = findBestNode { n ->
+                  n.isVisibleToUser && nodeTextMatchesContains(n, "Subscribe to occasional")
+              }?.let { boundsOf(it).top }
+              val limit = promoTop ?: btnTop
+              return allNodes()
+                  .filter { n ->
+                      val r = boundsOf(n)
+                      n.isVisibleToUser && !r.isEmpty &&
+                          (n.isCheckable || n.className?.toString()?.contains("CheckBox", ignoreCase = true) == true) &&
+                          r.top < limit
+                  }
+                  .minByOrNull { boundsOf(it).top }
+          }
+
+          /** Returns true ONLY once the first checkbox is confirmed checked (or blind-tapped when no node is exposed). */
+          private suspend fun ensureTermsChecked(screenW: Int, screenH: Int): Boolean {
+              for (attempt in 1..3) {
+                  val cb = findFirstTermsCheckbox(screenH)
+                  if (cb == null) {
+                      if (termsBlindTapped) return true
+                      val agreeNode = findBestNode { n ->
+                          n.isVisibleToUser && nodeTextMatchesContains(n, "I agree to Anthropic")
+                      } ?: return true   // no terms UI at all -> nothing to tick
+                      val ar = boundsOf(agreeNode)
+                      if (ar.isEmpty) return false
+                      val cbX = (ar.left - screenW * 0.045f).coerceAtLeast(screenW * 0.09f)
+                      val cbY = ar.top + (ar.height() * 0.16f)
+                      AutomationState.log("Tapping first checkbox area at ($cbX, $cbY)...")
+                      tap(cbX, cbY)
+                      termsBlindTapped = true
+                      delay(700)
+                      return true
+                  }
+                  if (cb.isChecked) {
+                      AutomationState.log("First checkbox confirmed CHECKED")
+                      return true
+                  }
+                  AutomationState.log("Checking FIRST checkbox (Terms & 18+), attempt $attempt...")
+                  val r = boundsOf(cb)
+                  var done = false
+                  var cur: AccessibilityNodeInfo? = cb
+                  for (i in 0..2) {
+                      if (cur != null && cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                          done = true
+                          break
+                      }
+                      cur = cur?.parent
+                  }
+                  if (!done && r.centerX() in 1 until screenW && r.centerY() in 1 until screenH) {
+                      tap(r.centerX().toFloat(), r.centerY().toFloat())
+                  }
+                  delay(800)
+              }
+              val finalCb = findFirstTermsCheckbox(screenH)
+              if (finalCb?.isChecked == true) return true
+              error("Could not tick the Terms checkbox; refusing to press Continue")
+          }
               private fun findNameFieldNode(): AccessibilityNodeInfo? {
                   val (screenW, screenH) = screenSize()
                   return findBestNode { n ->
