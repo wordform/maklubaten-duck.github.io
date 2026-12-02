@@ -1,0 +1,1705 @@
+name: Build MS Notepad APK
+
+# Put this single file at  .github/workflows/build-ms-notepad-apk.yml  in any GitHub repo.
+# Actions tab -> "Build MS Notepad APK" -> Run workflow.
+# The signed APK appears under Releases (direct .apk) and as a build artifact.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK packages
+        run: |
+          # The runner image already ships the Android SDK, so no setup action is needed.
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKM="$(command -v sdkmanager || ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n1)"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate project - Gradle files
+        run: |
+          mkdir -p msnotepad/app/src/main/java/com/msnotepad/app
+          mkdir -p msnotepad/app/src/main/res/values
+          mkdir -p msnotepad/app/src/main/res/values-night
+          mkdir -p msnotepad/app/src/main/res/drawable
+          mkdir -p msnotepad/app/src/main/res/mipmap-anydpi-v26
+          echo "sdk.dir=$ANDROID_HOME" > msnotepad/local.properties
+
+          cat > msnotepad/settings.gradle <<'GEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MSNotepad"
+          include ':app'
+          GEOF
+
+          cat > msnotepad/build.gradle <<'GEOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          GEOF
+
+          cat > msnotepad/gradle.properties <<'GEOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          GEOF
+
+          cat > msnotepad/app/build.gradle <<'GEOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.msnotepad.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.msnotepad.app"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              signingConfigs {
+                  release {
+                      storeFile file("release.jks")
+                      storePassword "msnotepad"
+                      keyAlias "msnotepad"
+                      keyPassword "msnotepad"
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.release
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              lint {
+                  abortOnError false
+                  checkReleaseBuilds false
+              }
+          }
+          GEOF
+
+      - name: Generate project - manifest and resources
+        run: |
+          cat > msnotepad/app/src/main/AndroidManifest.xml <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+                  android:maxSdkVersion="32" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:largeHeap="true"
+                  android:supportsRtl="true"
+                  android:theme="@style/AppTheme">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+                      android:windowSoftInputMode="adjustResize|stateHidden">
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+
+                      <!-- Any file, any MIME type, from any file manager -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <action android:name="android.intent.action.EDIT" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="content" />
+                          <data android:scheme="file" />
+                          <data android:mimeType="*/*" />
+                      </intent-filter>
+
+                      <!-- Same, for file managers that send no MIME type at all -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <action android:name="android.intent.action.EDIT" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="content" />
+                          <data android:scheme="file" />
+                      </intent-filter>
+
+                      <!-- file:// URIs with explicit host/path (older file managers) -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <action android:name="android.intent.action.EDIT" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:scheme="file" />
+                          <data android:host="*" />
+                          <data android:pathPattern=".*" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <action android:name="android.intent.action.EDIT" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:scheme="file" />
+                          <data android:host="*" />
+                          <data android:mimeType="*/*" />
+                          <data android:pathPattern=".*" />
+                      </intent-filter>
+
+                      <!-- "Share" / "Send to" from any app -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="*/*" />
+                      </intent-filter>
+                  </activity>
+
+                  <provider
+                      android:name=".ClipProvider"
+                      android:authorities="com.msnotepad.app.clip"
+                      android:exported="false"
+                      android:grantUriPermissions="true" />
+              </application>
+          </manifest>
+          XEOF
+
+          cat > msnotepad/app/src/main/res/values/strings.xml <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">MS Notepad</string>
+          </resources>
+          XEOF
+
+          cat > msnotepad/app/src/main/res/values/styles.xml <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+                  <item name="android:windowBackground">@android:color/white</item>
+              </style>
+          </resources>
+          XEOF
+
+          cat > msnotepad/app/src/main/res/values-night/styles.xml <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">#FF1E1E1E</item>
+              </style>
+          </resources>
+          XEOF
+
+          cat > msnotepad/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+              <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
+          </adaptive-icon>
+          XEOF
+
+          cat > msnotepad/app/src/main/res/drawable/ic_launcher_background.xml <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:aapt="http://schemas.android.com/aapt"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:pathData="M0,0h108v108h-108z">
+                  <aapt:attr name="android:fillColor">
+                      <gradient
+                          android:type="linear"
+                          android:startX="0"
+                          android:startY="0"
+                          android:endX="108"
+                          android:endY="108">
+                          <item android:offset="0.0" android:color="#FF080C24" />
+                          <item android:offset="0.6" android:color="#FF18267A" />
+                          <item android:offset="1.0" android:color="#FF3B2A9E" />
+                      </gradient>
+                  </aapt:attr>
+              </path>
+              <path
+                  android:fillColor="#2250A0FF"
+                  android:pathData="M54,54m-36,0a36,36 0 1,0 72,0a36,36 0 1,0 -72,0" />
+              <path
+                  android:fillColor="#14FFFFFF"
+                  android:pathData="M8,10h3v3h-3z M20,18h3v3h-3z M90,14h3v3h-3z M97,30h3v3h-3z M10,86h3v3h-3z M24,96h3v3h-3z M88,92h3v3h-3z M96,76h3v3h-3z M14,48h3v3h-3z M94,52h3v3h-3z" />
+          </vector>
+          XEOF
+
+          cat > msnotepad/app/src/main/res/drawable/ic_launcher_foreground.xml <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <!-- soft shadow -->
+              <path
+                  android:fillColor="#40000000"
+                  android:pathData="M35.5,38 Q35.5,30 43.5,30 L63.5,30 L77.5,44 L77.5,74 Q77.5,82 69.5,82 L43.5,82 Q35.5,82 35.5,74 Z" />
+              <!-- paper with folded corner -->
+              <path
+                  android:fillColor="#FFF5F1E6"
+                  android:pathData="M33,36 Q33,28 41,28 L61,28 L75,42 L75,72 Q75,80 67,80 L41,80 Q33,80 33,72 Z" />
+              <path
+                  android:fillColor="#FFD3CBB4"
+                  android:pathData="M61,28 L61,38 Q61,42 65,42 L75,42 Z" />
+              <!-- text lines -->
+              <path
+                  android:fillColor="#FF1B2A6B"
+                  android:pathData="M39,46h24v3h-24z M39,52.5h27v3h-27z M39,59h15v3h-15z" />
+              <!-- amber caret -->
+              <path
+                  android:fillColor="#FFFFB020"
+                  android:pathData="M56.5,57.5h3v6h-3z" />
+              <!-- raw bytes turning into text -->
+              <path
+                  android:fillColor="#FF14B8A6"
+                  android:pathData="M39,67h3v3h-3z M49,67h3v3h-3z M64,67h3v3h-3z M44,72h3v3h-3z M59,72h3v3h-3z M69,72h3v3h-3z" />
+              <path
+                  android:fillColor="#8014B8A6"
+                  android:pathData="M44,67h3v3h-3z M54,67h3v3h-3z M59,67h3v3h-3z M39,72h3v3h-3z M49,72h3v3h-3z M54,72h3v3h-3z M64,72h3v3h-3z" />
+          </vector>
+          XEOF
+
+          cat > msnotepad/app/src/main/res/drawable/ic_launcher_monochrome.xml <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#FF000000"
+                  android:fillType="evenOdd"
+                  android:pathData="M33,36 Q33,28 41,28 L61,28 L75,42 L75,72 Q75,80 67,80 L41,80 Q33,80 33,72 Z M39,46h24v3h-24z M39,52.5h27v3h-27z M39,59h15v3h-15z M56.5,57.5h3v6h-3z M39,67h3v3h-3z M44,67h3v3h-3z M49,67h3v3h-3z M54,67h3v3h-3z M59,67h3v3h-3z M64,67h3v3h-3z M39,72h3v3h-3z M44,72h3v3h-3z M49,72h3v3h-3z M54,72h3v3h-3z M59,72h3v3h-3z M64,72h3v3h-3z M69,72h3v3h-3z" />
+          </vector>
+          XEOF
+
+      - name: Generate project - ClipProvider.java
+        run: |
+          cat > msnotepad/app/src/main/java/com/msnotepad/app/ClipProvider.java <<'JEOF'
+          package com.msnotepad.app;
+
+          import android.content.ClipDescription;
+          import android.content.ContentProvider;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.database.Cursor;
+          import android.database.MatrixCursor;
+          import android.net.Uri;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.OpenableColumns;
+
+          import java.io.File;
+          import java.io.FileNotFoundException;
+
+          /**
+           * Serves the "huge copy" file to the clipboard. The system clipboard cannot hold
+           * more than about 1 MB of inline text, but it can hold a content:// URI. Any app that
+           * pastes text reads the whole file through this provider, so there is no size limit.
+           */
+          public class ClipProvider extends ContentProvider {
+
+              public static final String AUTH = "com.msnotepad.app.clip";
+              public static final Uri URI = Uri.parse("content://" + AUTH + "/copy/MS_Notepad_copy.txt");
+
+              public static File file(Context c) {
+                  File d = new File(c.getCacheDir(), "clip");
+                  d.mkdirs();
+                  return new File(d, "copy.txt");
+              }
+
+              @Override
+              public boolean onCreate() {
+                  return true;
+              }
+
+              @Override
+              public Cursor query(Uri uri, String[] projection, String selection,
+                                  String[] selectionArgs, String sortOrder) {
+                  File f = file(getContext());
+                  String[] cols = projection != null ? projection
+                          : new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
+                  MatrixCursor c = new MatrixCursor(cols);
+                  Object[] row = new Object[cols.length];
+                  for (int i = 0; i < cols.length; i++) {
+                      if (OpenableColumns.DISPLAY_NAME.equals(cols[i])) row[i] = "MS_Notepad_copy.txt";
+                      else if (OpenableColumns.SIZE.equals(cols[i])) row[i] = f.length();
+                  }
+                  c.addRow(row);
+                  return c;
+              }
+
+              @Override
+              public String getType(Uri uri) {
+                  return "text/plain";
+              }
+
+              @Override
+              public String[] getStreamTypes(Uri uri, String mimeTypeFilter) {
+                  if (mimeTypeFilter != null && ClipDescription.compareMimeTypes("text/plain", mimeTypeFilter)) {
+                      return new String[]{"text/plain"};
+                  }
+                  return null;
+              }
+
+              @Override
+              public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+                  return ParcelFileDescriptor.open(file(getContext()), ParcelFileDescriptor.MODE_READ_ONLY);
+              }
+
+              @Override
+              public Uri insert(Uri uri, ContentValues values) {
+                  return null;
+              }
+
+              @Override
+              public int delete(Uri uri, String selection, String[] selectionArgs) {
+                  return 0;
+              }
+
+              @Override
+              public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
+                  return 0;
+              }
+          }
+          JEOF
+
+      - name: Generate project - MainActivity.java
+        run: |
+          cat > msnotepad/app/src/main/java/com/msnotepad/app/MainActivity.java <<'JEOF'
+          package com.msnotepad.app;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.ContentResolver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.res.Configuration;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.ColorDrawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.OpenableColumns;
+          import android.text.Editable;
+          import android.text.InputType;
+          import android.text.Layout;
+          import android.text.SpannableString;
+          import android.text.Spanned;
+          import android.text.TextUtils;
+          import android.text.TextWatcher;
+          import android.text.style.BackgroundColorSpan;
+          import android.util.LruCache;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.inputmethod.EditorInfo;
+          import android.view.inputmethod.InputMethodManager;
+          import android.widget.AbsListView;
+          import android.widget.BaseAdapter;
+          import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.HorizontalScrollView;
+          import android.widget.LinearLayout;
+          import android.widget.ListView;
+          import android.widget.ProgressBar;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.io.BufferedWriter;
+          import java.io.Closeable;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileNotFoundException;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.io.OutputStreamWriter;
+          import java.io.RandomAccessFile;
+          import java.io.Writer;
+          import java.nio.ByteBuffer;
+          import java.nio.CharBuffer;
+          import java.nio.channels.FileChannel;
+          import java.nio.charset.Charset;
+          import java.nio.charset.CharsetDecoder;
+          import java.nio.charset.CoderResult;
+          import java.nio.charset.CodingErrorAction;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.List;
+          import java.util.Locale;
+
+          /**
+           * MS Notepad - opens ANY file as text. Files are never loaded whole: they are read
+           * in ~16 KB pages straight from disk, so a multi-gigabyte file opens instantly.
+           */
+          public class MainActivity extends Activity {
+
+              static final int PAGE = 16 * 1024;
+              static final int PART_PAGES = 12;               // ~192 KB per "copy part"
+              static final int DIRECT_BYTES = 192 * 1024;     // below this, copy straight to clipboard
+              static final int PLAIN_CHARS = 150000;
+              static final long EDIT_MAX = 2L * 1024 * 1024;
+              static final int REQ_OPEN = 101;
+              static final int REQ_SAVE = 102;
+
+              static final int M_UTF8 = 0, M_U16LE = 1, M_U16BE = 2, M_ANSI = 3, M_BIN = 4;
+              static final Charset WIN1252 = Charset.forName("windows-1252");
+              static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+              static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+              final Handler ui = new Handler(Looper.getMainLooper());
+              boolean night;
+              int cBg, cFg, cBar, cAccent, cSub, cChip, cHi;
+              float textSp = 13f;
+
+              LinearLayout root, findBar;
+              TextView titleView, subView, statusView, btnEdit, btnSave;
+              ListView listView;
+              EditText editor, findBox;
+              FrameLayout body;
+              ProgressBar progress;
+              ClipboardManager clipboard;
+
+              Uri uri;
+              String docName = "Untitled.txt";
+              Source src;
+              Model model;
+              PageAdapter adapter;
+
+              boolean editing, dirty, loading, copying;
+              boolean crlf;
+              boolean editBom;
+              int editMode = M_UTF8;
+              int nextPart = 0;
+              String hlQuery = "";
+              String lastQuery = "";
+              int lastFindPage = -1, lastFindIdx = -1, findGen = 0;
+              byte[] pendingSave;
+
+              // ------------------------------------------------------------------ lifecycle
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                  night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                          == Configuration.UI_MODE_NIGHT_YES;
+                  if (night) {
+                      cBg = 0xFF1E1E1E; cFg = 0xFFE8E8E8; cBar = 0xFF2D2D2D;
+                      cSub = 0xFF9A9A9A; cChip = 0xFF3C3C3C; cHi = 0x88FFC107;
+                  } else {
+                      cBg = 0xFFFFFFFF; cFg = 0xFF111111; cBar = 0xFFF0F0F0;
+                      cSub = 0xFF6B6B6B; cChip = 0xFFE1E1E1; cHi = 0xAAFFE066;
+                  }
+                  cAccent = 0xFF0F6CBD;
+                  buildUi();
+
+                  Intent in = getIntent();
+                  Uri u = in == null ? null : in.getData();
+                  String sharedText = null;
+                  if (u == null && in != null && Intent.ACTION_SEND.equals(in.getAction())) {
+                      Uri s = in.getParcelableExtra(Intent.EXTRA_STREAM);
+                      if (s != null) u = s;
+                      else sharedText = in.getStringExtra(Intent.EXTRA_TEXT);
+                  }
+                  if (u == null && b != null && b.getString("uri") != null) {
+                      u = Uri.parse(b.getString("uri"));
+                  }
+                  if (u != null) openUri(u, false);
+                  else startNew(sharedText == null ? "" : sharedText);
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle out) {
+                  super.onSaveInstanceState(out);
+                  if (uri != null) out.putString("uri", uri.toString());
+              }
+
+              @Override
+              protected void onDestroy() {
+                  super.onDestroy();
+                  findGen++;
+                  if (src != null) src.close();
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (findBar.getVisibility() == View.VISIBLE) {
+                      toggleFind();
+                  } else if (editing && dirty) {
+                      confirmDiscard(new Runnable() {
+                          @Override public void run() { dirty = false; finish(); }
+                      });
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+
+              // ------------------------------------------------------------------ UI
+
+              int dp(float v) {
+                  return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
+                          getResources().getDisplayMetrics());
+              }
+
+              TextView label(float sp, int color, boolean bold) {
+                  TextView t = new TextView(this);
+                  t.setTextSize(sp);
+                  t.setTextColor(color);
+                  if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+                  return t;
+              }
+
+              TextView chip(String text, boolean primary, View.OnClickListener l) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextSize(12);
+                  t.setTypeface(Typeface.DEFAULT_BOLD);
+                  t.setGravity(Gravity.CENTER);
+                  t.setTextColor(primary ? Color.WHITE : cFg);
+                  GradientDrawable g = new GradientDrawable();
+                  g.setCornerRadius(dp(8));
+                  g.setColor(primary ? cAccent : cChip);
+                  t.setBackground(g);
+                  t.setPadding(dp(14), dp(9), dp(14), dp(9));
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(WRAP, WRAP);
+                  lp.setMargins(dp(4), dp(6), dp(4), dp(6));
+                  t.setLayoutParams(lp);
+                  t.setClickable(true);
+                  t.setOnClickListener(l);
+                  return t;
+              }
+
+              void buildUi() {
+                  getWindow().setStatusBarColor(cBar);
+                  getWindow().setNavigationBarColor(cBar);
+                  if (!night) {
+                      int flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                      if (Build.VERSION.SDK_INT >= 27) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                      getWindow().getDecorView().setSystemUiVisibility(flags);
+                  }
+
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(cBg);
+
+                  LinearLayout head = new LinearLayout(this);
+                  head.setOrientation(LinearLayout.VERTICAL);
+                  head.setBackgroundColor(cBar);
+                  head.setPadding(dp(14), dp(10), dp(14), dp(2));
+                  titleView = label(16, cFg, true);
+                  titleView.setSingleLine(true);
+                  titleView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                  subView = label(11.5f, cSub, false);
+                  subView.setSingleLine(true);
+                  head.addView(titleView);
+                  head.addView(subView);
+
+                  HorizontalScrollView hs = new HorizontalScrollView(this);
+                  hs.setBackgroundColor(cBar);
+                  hs.setHorizontalScrollBarEnabled(false);
+                  LinearLayout chips = new LinearLayout(this);
+                  chips.setOrientation(LinearLayout.HORIZONTAL);
+                  chips.setPadding(dp(6), 0, dp(6), 0);
+                  hs.addView(chips);
+                  chips.addView(chip("COPY ALL", true, new View.OnClickListener() {
+                      @Override public void onClick(View v) { copyAll(); }
+                  }));
+                  chips.addView(chip("COPY PART", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) { copyNextPart(); }
+                  }));
+                  chips.addView(chip("COPY VISIBLE", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) { copyVisible(); }
+                  }));
+                  chips.addView(chip("FIND", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) { toggleFind(); }
+                  }));
+                  chips.addView(chip("GO TO", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) { goTo(); }
+                  }));
+                  btnEdit = chip("EDIT", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) { toggleEdit(); }
+                  });
+                  chips.addView(btnEdit);
+                  btnSave = chip("SAVE", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) { save(); }
+                  });
+                  btnSave.setVisibility(View.GONE);
+                  chips.addView(btnSave);
+                  chips.addView(chip("OPEN", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) { pickFile(); }
+                  }));
+                  chips.addView(chip("NEW", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          if (editing && dirty) {
+                              confirmDiscard(new Runnable() {
+                                  @Override public void run() { startNew(""); }
+                              });
+                          } else {
+                              startNew("");
+                          }
+                      }
+                  }));
+                  chips.addView(chip("A\u2212", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) { zoom(-1); }
+                  }));
+                  chips.addView(chip("A+", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) { zoom(1); }
+                  }));
+
+                  progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                  progress.setMax(1000);
+                  progress.setVisibility(View.GONE);
+
+                  body = new FrameLayout(this);
+                  listView = new ListView(this);
+                  listView.setDivider(null);
+                  listView.setDividerHeight(0);
+                  listView.setFastScrollEnabled(true);
+                  listView.setSelector(new ColorDrawable(Color.TRANSPARENT));
+                  listView.setBackgroundColor(cBg);
+                  listView.setOnScrollListener(new AbsListView.OnScrollListener() {
+                      @Override public void onScrollStateChanged(AbsListView v, int s) { }
+                      @Override public void onScroll(AbsListView v, int first, int vis, int total) {
+                          updateStatus(first);
+                      }
+                  });
+                  body.addView(listView, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+                  findBar = new LinearLayout(this);
+                  findBar.setOrientation(LinearLayout.HORIZONTAL);
+                  findBar.setBackgroundColor(cBar);
+                  findBar.setGravity(Gravity.CENTER_VERTICAL);
+                  findBar.setPadding(dp(8), 0, dp(4), 0);
+                  findBar.setVisibility(View.GONE);
+                  findBox = new EditText(this);
+                  findBox.setHint("Find in file");
+                  findBox.setSingleLine(true);
+                  findBox.setTextColor(cFg);
+                  findBox.setHintTextColor(cSub);
+                  findBox.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+                  findBox.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+                      @Override public boolean onEditorAction(TextView v, int a, android.view.KeyEvent e) {
+                          find(true);
+                          return true;
+                      }
+                  });
+                  findBar.addView(findBox, new LinearLayout.LayoutParams(0, WRAP, 1f));
+                  findBar.addView(chip("\u25B2", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) { find(false); }
+                  }));
+                  findBar.addView(chip("\u25BC", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) { find(true); }
+                  }));
+                  findBar.addView(chip("\u2715", false, new View.OnClickListener() {
+                      @Override public void onClick(View v) { toggleFind(); }
+                  }));
+
+                  statusView = label(11, cSub, false);
+                  statusView.setBackgroundColor(cBar);
+                  statusView.setPadding(dp(12), dp(5), dp(12), dp(5));
+                  statusView.setSingleLine(true);
+
+                  root.addView(head, new LinearLayout.LayoutParams(MATCH, WRAP));
+                  root.addView(hs, new LinearLayout.LayoutParams(MATCH, WRAP));
+                  root.addView(progress, new LinearLayout.LayoutParams(MATCH, dp(3)));
+                  root.addView(body, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+                  root.addView(findBar, new LinearLayout.LayoutParams(MATCH, WRAP));
+                  root.addView(statusView, new LinearLayout.LayoutParams(MATCH, WRAP));
+                  setContentView(root);
+              }
+
+              void buildEditor() {
+                  editor = new EditText(this);
+                  editor.setTypeface(Typeface.MONOSPACE);
+                  editor.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp);
+                  editor.setTextColor(cFg);
+                  editor.setBackgroundColor(cBg);
+                  editor.setGravity(Gravity.TOP | Gravity.START);
+                  editor.setHorizontallyScrolling(false);
+                  editor.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                          | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                  editor.setPadding(dp(10), dp(8), dp(10), dp(8));
+                  editor.addTextChangedListener(new TextWatcher() {
+                      @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void afterTextChanged(Editable e) {
+                          if (loading) return;
+                          dirty = true;
+                          titleView.setText("\u25CF " + docName);
+                          statusView.setText(String.format(Locale.US, "%,d characters  \u2022  modified", e.length()));
+                      }
+                  });
+                  body.addView(editor, new FrameLayout.LayoutParams(MATCH, MATCH));
+              }
+
+              void setHeader(String title, String sub) {
+                  titleView.setText(title);
+                  subView.setText(sub);
+              }
+
+              void toast(String s) {
+                  Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+              }
+
+              void showBusy(boolean on, boolean indeterminate) {
+                  progress.setIndeterminate(indeterminate);
+                  if (!indeterminate) progress.setProgress(0);
+                  progress.setVisibility(on ? View.VISIBLE : View.GONE);
+              }
+
+              void hideKeyboard() {
+                  InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                  if (imm != null) imm.hideSoftInputFromWindow(root.getWindowToken(), 0);
+              }
+
+              void zoom(int d) {
+                  textSp = Math.max(7f, Math.min(34f, textSp + d));
+                  if (adapter != null) adapter.notifyDataSetChanged();
+                  if (editor != null) editor.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp);
+              }
+
+              void updateStatus(int first) {
+                  if (editing || model == null) return;
+                  long off = Math.min(model.size, (long) first * PAGE);
+                  double pct = model.size == 0 ? 0 : 100.0 * off / model.size;
+                  statusView.setText(String.format(Locale.US,
+                          "Offset %,d of %,d bytes  \u2022  %.1f%%  \u2022  page %,d / %,d",
+                          off, model.size, pct, first + 1, model.pageCount));
+              }
+
+              static String human(long b) {
+                  if (b < 1024) return b + " B";
+                  double v = b;
+                  String[] u = {"KB", "MB", "GB", "TB"};
+                  int i = -1;
+                  while (v >= 1024 && i < 3) { v /= 1024; i++; }
+                  return String.format(Locale.US, "%.2f %s", v, u[i]);
+              }
+
+              void confirmDiscard(final Runnable onYes) {
+                  new AlertDialog.Builder(this)
+                          .setTitle("Discard changes?")
+                          .setMessage("You have unsaved changes in " + docName + ".")
+                          .setPositiveButton("Discard", new android.content.DialogInterface.OnClickListener() {
+                              @Override public void onClick(android.content.DialogInterface d, int w) { onYes.run(); }
+                          })
+                          .setNegativeButton("Keep editing", null)
+                          .show();
+              }
+
+              // ------------------------------------------------------------------ opening files
+
+              void pickFile() {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  startActivityForResult(i, REQ_OPEN);
+              }
+
+              void openUri(final Uri u, final boolean keepEditing) {
+                  showBusy(true, true);
+                  setHeader(displayNameOf(u), "Opening\u2026");
+                  new Thread(new Runnable() {
+                      @Override public void run() {
+                          try {
+                              final Source s = Source.open(MainActivity.this, u);
+                              final Model m = new Model(s);
+                              m.detect();
+                              ui.post(new Runnable() {
+                                  @Override public void run() {
+                                      showBusy(false, true);
+                                      showSource(s, m, u, keepEditing);
+                                  }
+                              });
+                          } catch (final Throwable t) {
+                              ui.post(new Runnable() {
+                                  @Override public void run() {
+                                      showBusy(false, true);
+                                      toast("Cannot open file: " + t);
+                                      if (model != null) setHeader(docName, "");
+                                      else setHeader(docName, "New document");
+                                  }
+                              });
+                          }
+                      }
+                  }).start();
+              }
+
+              String displayNameOf(Uri u) {
+                  return Source.displayName(this, u);
+              }
+
+              void showSource(Source s, Model m, Uri u, boolean keepEditing) {
+                  Source old = src;
+                  src = s;
+                  model = m;
+                  uri = u;
+                  docName = s.name;
+                  nextPart = 0;
+                  hlQuery = "";
+                  lastFindPage = -1;
+                  lastFindIdx = -1;
+                  adapter = new PageAdapter();
+                  listView.setAdapter(adapter);
+                  boolean stay = keepEditing && editing;
+                  if (!stay) {
+                      editing = false;
+                      dirty = false;
+                      if (editor != null) editor.setVisibility(View.GONE);
+                      listView.setVisibility(View.VISIBLE);
+                      btnEdit.setText("EDIT");
+                      btnSave.setVisibility(View.GONE);
+                  }
+                  setHeader(docName, human(m.size) + "  \u2022  " + m.label() + "  \u2022  "
+                          + String.format(Locale.US, "%,d", m.pageCount) + " pages");
+                  if (!stay) updateStatus(0);
+                  if (old != null) old.close();
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (res != RESULT_OK || data == null || data.getData() == null) return;
+                  Uri u = data.getData();
+                  if (req == REQ_OPEN) {
+                      try {
+                          getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                      } catch (Throwable ignored) { }
+                      openUri(u, false);
+                  } else if (req == REQ_SAVE && pendingSave != null) {
+                      try {
+                          OutputStream os = getContentResolver().openOutputStream(u, "wt");
+                          if (os == null) throw new IOException("Cannot write to that location");
+                          try {
+                              os.write(pendingSave);
+                              os.flush();
+                          } finally {
+                              os.close();
+                          }
+                          pendingSave = null;
+                          dirty = false;
+                          docName = displayNameOf(u);
+                          titleView.setText(docName);
+                          toast("Saved " + docName);
+                          openUri(u, true);
+                      } catch (Throwable t) {
+                          toast("Save failed: " + t);
+                      }
+                  }
+              }
+
+              // ------------------------------------------------------------------ edit / save
+
+              void startNew(String text) {
+                  if (src != null) { src.close(); src = null; }
+                  model = null;
+                  adapter = null;
+                  uri = null;
+                  docName = "Untitled.txt";
+                  editMode = M_UTF8;
+                  editBom = false;
+                  crlf = false;
+                  showEditor(text);
+                  setHeader(docName, "New document  \u2022  UTF-8");
+              }
+
+              void showEditor(String text) {
+                  if (editor == null) buildEditor();
+                  editing = true;
+                  loading = true;
+                  editor.setText(text);
+                  loading = false;
+                  dirty = false;
+                  listView.setVisibility(View.GONE);
+                  editor.setVisibility(View.VISIBLE);
+                  btnEdit.setText("VIEW");
+                  btnSave.setVisibility(View.VISIBLE);
+                  statusView.setText(String.format(Locale.US, "%,d characters", text.length()));
+              }
+
+              void toggleEdit() {
+                  if (editing) {
+                      if (model == null) {
+                          toast("Save this document first - after that it can be opened in view mode.");
+                          return;
+                      }
+                      if (dirty) {
+                          confirmDiscard(new Runnable() {
+                              @Override public void run() { leaveEdit(); }
+                          });
+                      } else {
+                          leaveEdit();
+                      }
+                      return;
+                  }
+                  if (model == null) return;
+                  if (model.mode == M_BIN) {
+                      toast("Binary files are view-only (editing text would corrupt them). Copy works fine.");
+                      return;
+                  }
+                  if (model.size > EDIT_MAX) {
+                      toast("Editing is limited to 2 MB. Viewing and copying have no size limit.");
+                      return;
+                  }
+                  StringBuilder sb = new StringBuilder();
+                  for (int p = 0; p < model.pageCount; p++) sb.append(model.read(p));
+                  editMode = model.mode;
+                  editBom = model.bom > 0;
+                  crlf = model.crlf;
+                  showEditor(sb.toString());
+              }
+
+              void leaveEdit() {
+                  editing = false;
+                  dirty = false;
+                  editor.setVisibility(View.GONE);
+                  listView.setVisibility(View.VISIBLE);
+                  btnEdit.setText("EDIT");
+                  btnSave.setVisibility(View.GONE);
+                  titleView.setText(docName);
+                  hideKeyboard();
+                  updateStatus(listView.getFirstVisiblePosition());
+              }
+
+              byte[] encodeEditor() {
+                  String t = editor.getText().toString();
+                  if (crlf) t = t.replace("\n", "\r\n");
+                  Charset cs;
+                  byte[] bom = new byte[0];
+                  if (editMode == M_ANSI && !WIN1252.newEncoder().canEncode(t)) {
+                      editMode = M_UTF8;
+                      toast("Saved as UTF-8 (text contains characters ANSI cannot hold).");
+                  }
+                  switch (editMode) {
+                      case M_U16LE:
+                          cs = StandardCharsets.UTF_16LE;
+                          bom = new byte[]{(byte) 0xFF, (byte) 0xFE};
+                          break;
+                      case M_U16BE:
+                          cs = StandardCharsets.UTF_16BE;
+                          bom = new byte[]{(byte) 0xFE, (byte) 0xFF};
+                          break;
+                      case M_ANSI:
+                          cs = WIN1252;
+                          break;
+                      default:
+                          cs = StandardCharsets.UTF_8;
+                          if (editBom) bom = new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+                  }
+                  byte[] bodyBytes = t.getBytes(cs);
+                  byte[] out = new byte[bom.length + bodyBytes.length];
+                  System.arraycopy(bom, 0, out, 0, bom.length);
+                  System.arraycopy(bodyBytes, 0, out, bom.length, bodyBytes.length);
+                  return out;
+              }
+
+              void save() {
+                  if (!editing) return;
+                  byte[] data = encodeEditor();
+                  if (uri != null) {
+                      try {
+                          OutputStream os = getContentResolver().openOutputStream(uri, "wt");
+                          if (os == null) throw new IOException("no stream");
+                          try {
+                              os.write(data);
+                              os.flush();
+                          } finally {
+                              os.close();
+                          }
+                          dirty = false;
+                          titleView.setText(docName);
+                          toast("Saved " + docName);
+                          openUri(uri, true);
+                          return;
+                      } catch (Throwable t) {
+                          // read-only grant or provider refuses writes: fall through to Save As
+                      }
+                  }
+                  pendingSave = data;
+                  Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("application/octet-stream");
+                  i.putExtra(Intent.EXTRA_TITLE, docName);
+                  startActivityForResult(i, REQ_SAVE);
+              }
+
+              // ------------------------------------------------------------------ copy engine
+
+              void setPlain(String s, String msg) {
+                  try {
+                      clipboard.setPrimaryClip(ClipData.newPlainText("MS Notepad", s));
+                      toast(msg);
+                  } catch (Throwable t) {
+                      toast("Clipboard refused the text: " + t);
+                  }
+              }
+
+              /** Small text goes inline, anything large goes through the file-backed clip. */
+              void copyString(String s, String msg) {
+                  if (s.length() <= PLAIN_CHARS) {
+                      setPlain(s, msg);
+                      return;
+                  }
+                  try {
+                      Writer w = new BufferedWriter(new OutputStreamWriter(
+                              new FileOutputStream(ClipProvider.file(this)), StandardCharsets.UTF_8));
+                      try {
+                          w.write(s);
+                      } finally {
+                          w.close();
+                      }
+                      finishBigCopy(s.length(), msg);
+                  } catch (Throwable t) {
+                      toast("Copy failed: " + t);
+                  }
+              }
+
+              void copyAll() {
+                  if (editing) {
+                      int a = editor.getSelectionStart(), b = editor.getSelectionEnd();
+                      String all = editor.getText().toString();
+                      if (a >= 0 && b > a) copyString(all.substring(a, b), "Selection copied");
+                      else copyString(all, "Whole document copied");
+                      return;
+                  }
+                  if (model == null) {
+                      toast("Nothing to copy");
+                      return;
+                  }
+                  if (model.size <= DIRECT_BYTES) {
+                      StringBuilder sb = new StringBuilder();
+                      for (int p = 0; p < model.pageCount; p++) sb.append(model.read(p));
+                      setPlain(sb.toString(), "Whole file copied");
+                  } else {
+                      bigCopy(0, model.pageCount, "Whole file copied");
+                  }
+              }
+
+              void bigCopy(final int from, final int to, final String msg) {
+                  if (copying) {
+                      toast("A copy is already running");
+                      return;
+                  }
+                  copying = true;
+                  showBusy(true, false);
+                  final Model m = model;
+                  new Thread(new Runnable() {
+                      @Override public void run() {
+                          long chars = 0;
+                          try {
+                              Writer w = new BufferedWriter(new OutputStreamWriter(
+                                      new FileOutputStream(ClipProvider.file(MainActivity.this)),
+                                      StandardCharsets.UTF_8), 1 << 16);
+                              try {
+                                  for (int p = from; p < to; p++) {
+                                      String page = m.read(p);
+                                      w.write(page);
+                                      chars += page.length();
+                                      if (((p - from) & 15) == 0) {
+                                          final int pr = (int) (1000L * (p - from) / Math.max(1, to - from));
+                                          ui.post(new Runnable() {
+                                              @Override public void run() { progress.setProgress(pr); }
+                                          });
+                                      }
+                                  }
+                              } finally {
+                                  w.close();
+                              }
+                              final long total = chars;
+                              ui.post(new Runnable() {
+                                  @Override public void run() {
+                                      copying = false;
+                                      showBusy(false, false);
+                                      finishBigCopy(total, msg);
+                                  }
+                              });
+                          } catch (final Throwable err) {
+                              ui.post(new Runnable() {
+                                  @Override public void run() {
+                                      copying = false;
+                                      showBusy(false, false);
+                                      toast("Copy failed: " + err);
+                                  }
+                              });
+                          }
+                      }
+                  }).start();
+              }
+
+              void finishBigCopy(long chars, String msg) {
+                  try {
+                      ClipData cd = ClipData.newUri(getContentResolver(), "MS Notepad text", ClipProvider.URI);
+                      clipboard.setPrimaryClip(cd);
+                      toast(msg + " - " + String.format(Locale.US, "%,d", chars)
+                              + " characters ready to paste. If an app will not paste it, use COPY PART.");
+                  } catch (Throwable t) {
+                      toast("Clipboard error: " + t);
+                  }
+              }
+
+              void copyNextPart() {
+                  if (editing || model == null) {
+                      toast("COPY PART works while viewing a file");
+                      return;
+                  }
+                  int parts = (model.pageCount + PART_PAGES - 1) / PART_PAGES;
+                  if (nextPart >= parts) nextPart = 0;
+                  int from = nextPart * PART_PAGES;
+                  int to = Math.min(model.pageCount, from + PART_PAGES);
+                  StringBuilder sb = new StringBuilder();
+                  for (int p = from; p < to; p++) sb.append(model.read(p));
+                  setPlain(sb.toString(), "Part " + (nextPart + 1) + " of " + parts
+                          + " copied - tap COPY PART again for the next one");
+                  nextPart++;
+              }
+
+              void copyVisible() {
+                  if (editing) {
+                      copyAll();
+                      return;
+                  }
+                  if (model == null) return;
+                  int a = Math.max(0, listView.getFirstVisiblePosition());
+                  int b = Math.min(model.pageCount - 1, Math.max(a, listView.getLastVisiblePosition()));
+                  StringBuilder sb = new StringBuilder();
+                  for (int p = a; p <= b; p++) sb.append(model.read(p));
+                  copyString(sb.toString(), "Visible text copied");
+              }
+
+              // ------------------------------------------------------------------ navigation / find
+
+              void goTo() {
+                  if (editing || model == null) return;
+                  final EditText in = new EditText(this);
+                  in.setSingleLine(true);
+                  in.setHint("Byte offset, or a percentage like 50%");
+                  new AlertDialog.Builder(this)
+                          .setTitle("Go to")
+                          .setView(in)
+                          .setPositiveButton("Go", new android.content.DialogInterface.OnClickListener() {
+                              @Override public void onClick(android.content.DialogInterface d, int w) {
+                                  try {
+                                      String s = in.getText().toString().trim().replace(",", "");
+                                      long off;
+                                      if (s.endsWith("%")) {
+                                          double pct = Double.parseDouble(s.substring(0, s.length() - 1));
+                                          off = (long) (pct / 100.0 * model.size);
+                                      } else {
+                                          off = Long.parseLong(s);
+                                      }
+                                      int page = (int) Math.min(model.pageCount - 1, Math.max(0, off / PAGE));
+                                      listView.setSelectionFromTop(page, 0);
+                                  } catch (Throwable t) {
+                                      toast("Enter a number such as 1048576 or 75%");
+                                  }
+                              }
+                          })
+                          .setNegativeButton("Cancel", null)
+                          .show();
+              }
+
+              void toggleFind() {
+                  if (findBar.getVisibility() == View.VISIBLE) {
+                      findBar.setVisibility(View.GONE);
+                      hlQuery = "";
+                      findGen++;
+                      if (adapter != null) adapter.notifyDataSetChanged();
+                      hideKeyboard();
+                  } else {
+                      findBar.setVisibility(View.VISIBLE);
+                      findBox.requestFocus();
+                      InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                      if (imm != null) imm.showSoftInput(findBox, 0);
+                  }
+              }
+
+              void findInEditor(String q, boolean fwd) {
+                  String t = editor.getText().toString().toLowerCase(Locale.ROOT);
+                  String lq = q.toLowerCase(Locale.ROOT);
+                  int from = fwd ? editor.getSelectionEnd() : editor.getSelectionStart() - 1;
+                  int idx;
+                  if (fwd) {
+                      idx = t.indexOf(lq, Math.max(0, from));
+                      if (idx < 0) idx = t.indexOf(lq);
+                  } else {
+                      idx = from < 0 ? -1 : t.lastIndexOf(lq, from);
+                      if (idx < 0) idx = t.lastIndexOf(lq);
+                  }
+                  if (idx < 0) {
+                      toast("Not found: " + q);
+                      return;
+                  }
+                  editor.requestFocus();
+                  editor.setSelection(idx, Math.min(t.length(), idx + q.length()));
+              }
+
+              void find(final boolean fwd) {
+                  final String q = findBox.getText().toString();
+                  if (q.isEmpty()) return;
+                  if (editing) {
+                      findInEditor(q, fwd);
+                      return;
+                  }
+                  if (model == null) return;
+                  final Model m = model;
+                  final int gen = ++findGen;
+                  final boolean same = q.equals(lastQuery) && lastFindPage >= 0;
+                  final int startPage = same ? lastFindPage : Math.max(0, listView.getFirstVisiblePosition());
+                  final int startIdx = same ? (fwd ? lastFindIdx + 1 : lastFindIdx)
+                          : (fwd ? 0 : Integer.MAX_VALUE);
+                  showBusy(true, false);
+                  new Thread(new Runnable() {
+                      @Override public void run() {
+                          final String lq = q.toLowerCase(Locale.ROOT);
+                          final int n = m.pageCount;
+                          for (int k = 0; k <= n; k++) {
+                              if (gen != findGen) return;
+                              int p = fwd ? (startPage + k) % n : (((startPage - k) % n) + n) % n;
+                              String t = m.read(p).toLowerCase(Locale.ROOT);
+                              int idx;
+                              if (k == 0) {
+                                  if (fwd) idx = t.indexOf(lq, startIdx);
+                                  else idx = startIdx <= 0 ? -1 : t.lastIndexOf(lq, Math.min(startIdx - 1, t.length()));
+                              } else {
+                                  idx = fwd ? t.indexOf(lq) : t.lastIndexOf(lq);
+                              }
+                              if (idx >= 0) {
+                                  final int fp = p, fi = idx;
+                                  ui.post(new Runnable() {
+                                      @Override public void run() {
+                                          if (gen != findGen) return;
+                                          showBusy(false, false);
+                                          lastFindPage = fp;
+                                          lastFindIdx = fi;
+                                          lastQuery = q;
+                                          hlQuery = q;
+                                          adapter.notifyDataSetChanged();
+                                          scrollToMatch(fp, fi);
+                                      }
+                                  });
+                                  return;
+                              }
+                              if ((k & 31) == 0) {
+                                  final int pr = (int) (1000L * k / (n + 1));
+                                  ui.post(new Runnable() {
+                                      @Override public void run() {
+                                          if (gen == findGen) progress.setProgress(pr);
+                                      }
+                                  });
+                              }
+                          }
+                          ui.post(new Runnable() {
+                              @Override public void run() {
+                                  if (gen != findGen) return;
+                                  showBusy(false, false);
+                                  toast("Not found: " + q);
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              void scrollToMatch(final int page, final int idx) {
+                  listView.setSelectionFromTop(page, 0);
+                  listView.postDelayed(new Runnable() {
+                      @Override public void run() {
+                          int first = listView.getFirstVisiblePosition();
+                          View v = listView.getChildAt(page - first);
+                          if (v instanceof TextView) {
+                              Layout l = ((TextView) v).getLayout();
+                              if (l != null) {
+                                  int off = Math.max(0, Math.min(idx, l.getText().length()));
+                                  int top = l.getLineTop(l.getLineForOffset(off));
+                                  listView.setSelectionFromTop(page, Math.min(0, -top + dp(90)));
+                              }
+                          }
+                      }
+                  }, 60);
+              }
+
+              SpannableString highlight(String t) {
+                  SpannableString sp = new SpannableString(t);
+                  String h = t.toLowerCase(Locale.ROOT);
+                  String q = hlQuery.toLowerCase(Locale.ROOT);
+                  if (q.isEmpty() || h.length() != t.length()) return sp;
+                  int i = 0, n = 0;
+                  while (n < 1000 && (i = h.indexOf(q, i)) >= 0) {
+                      sp.setSpan(new BackgroundColorSpan(cHi), i, i + q.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                      i += q.length();
+                      n++;
+                  }
+                  return sp;
+              }
+
+              // ------------------------------------------------------------------ list adapter
+
+              class PageAdapter extends BaseAdapter {
+                  @Override public int getCount() { return model == null ? 0 : model.pageCount; }
+                  @Override public Object getItem(int i) { return null; }
+                  @Override public long getItemId(int i) { return i; }
+
+                  @Override
+                  public View getView(int i, View cv, ViewGroup parent) {
+                      TextView tv = (TextView) cv;
+                      if (tv == null) {
+                          tv = new TextView(MainActivity.this);
+                          tv.setTypeface(Typeface.MONOSPACE);
+                          tv.setTextIsSelectable(true);
+                          tv.setLayoutParams(new AbsListView.LayoutParams(MATCH, WRAP));
+                      }
+                      boolean last = model != null && i == model.pageCount - 1;
+                      tv.setPadding(dp(10), 0, dp(10), last ? dp(48) : 0);
+                      tv.setTextColor(cFg);
+                      tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp);
+                      String t = model == null ? "" : model.page(i);
+                      if (!hlQuery.isEmpty() && i == lastFindPage) tv.setText(highlight(t));
+                      else tv.setText(t);
+                      return tv;
+                  }
+              }
+
+              // ------------------------------------------------------------------ data layer
+
+              /** Random-access byte source: a real seekable descriptor, or a cache copy for streams. */
+              static class Source implements Closeable {
+                  FileChannel ch;
+                  long size;
+                  String name = "file";
+                  File tmp;
+                  final List<Closeable> res = new ArrayList<Closeable>();
+
+                  static String displayName(Context ctx, Uri u) {
+                      String n = null;
+                      if ("content".equals(u.getScheme())) {
+                          Cursor c = null;
+                          try {
+                              c = ctx.getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME},
+                                      null, null, null);
+                              if (c != null && c.moveToFirst()) n = c.getString(0);
+                          } catch (Throwable ignored) {
+                          } finally {
+                              if (c != null) c.close();
+                          }
+                      }
+                      if (n == null || n.isEmpty()) {
+                          String p = u.getLastPathSegment();
+                          if (p == null) p = "file";
+                          int i = Math.max(p.lastIndexOf('/'), p.lastIndexOf(':'));
+                          n = p.substring(i + 1);
+                      }
+                      return n;
+                  }
+
+                  static Source open(Context ctx, Uri u) throws IOException {
+                      Source s = new Source();
+                      s.name = displayName(ctx, u);
+                      if ("file".equals(u.getScheme()) && u.getPath() != null) {
+                          RandomAccessFile raf = new RandomAccessFile(u.getPath(), "r");
+                          s.res.add(raf);
+                          s.ch = raf.getChannel();
+                          s.size = s.ch.size();
+                          return s;
+                      }
+                      ContentResolver cr = ctx.getContentResolver();
+                      ParcelFileDescriptor pfd = null;
+                      FileInputStream in = null;
+                      try {
+                          pfd = cr.openFileDescriptor(u, "r");
+                          if (pfd != null && pfd.getStatSize() >= 0) {
+                              in = new ParcelFileDescriptor.AutoCloseInputStream(pfd);
+                              FileChannel c = in.getChannel();
+                              long sz = c.size();
+                              if (sz > 0) c.read(ByteBuffer.allocate(1), sz - 1);   // proves it is seekable
+                              s.res.add(in);
+                              s.ch = c;
+                              s.size = sz;
+                              return s;
+                          }
+                      } catch (Exception e) {
+                          // fall through to the cache-copy path
+                      }
+                      try {
+                          if (in != null) in.close();
+                          else if (pfd != null) pfd.close();
+                      } catch (Exception ignored) { }
+
+                      File tmp = new File(ctx.getCacheDir(), "open_" + System.nanoTime() + ".bin");
+                      InputStream is = cr.openInputStream(u);
+                      if (is == null) throw new FileNotFoundException("Cannot open " + u);
+                      OutputStream os = new FileOutputStream(tmp);
+                      try {
+                          byte[] buf = new byte[1 << 16];
+                          int n;
+                          while ((n = is.read(buf)) != -1) os.write(buf, 0, n);
+                      } finally {
+                          try { is.close(); } catch (Exception ignored) { }
+                          os.close();
+                      }
+                      RandomAccessFile raf = new RandomAccessFile(tmp, "r");
+                      s.res.add(raf);
+                      s.ch = raf.getChannel();
+                      s.size = s.ch.size();
+                      s.tmp = tmp;
+                      return s;
+                  }
+
+                  byte[] read(long pos, int len) throws IOException {
+                      if (pos < 0) pos = 0;
+                      if (pos >= size || len <= 0) return new byte[0];
+                      len = (int) Math.min((long) len, size - pos);
+                      ByteBuffer bb = ByteBuffer.allocate(len);
+                      int got = 0;
+                      while (got < len) {
+                          int r = ch.read(bb, pos + got);
+                          if (r < 0) break;
+                          got += r;
+                      }
+                      byte[] arr = bb.array();
+                      return got == len ? arr : Arrays.copyOf(arr, got);
+                  }
+
+                  @Override
+                  public void close() {
+                      for (Closeable c : res) {
+                          try { c.close(); } catch (Exception ignored) { }
+                      }
+                      res.clear();
+                      if (tmp != null) tmp.delete();
+                  }
+              }
+
+              /** Splits a file into line-aligned pages and turns raw bytes into displayable text. */
+              static class Model {
+                  final Source src;
+                  final long size;
+                  final int pageCount;
+                  int mode = M_UTF8;
+                  int bom = 0;
+                  boolean crlf = false;
+                  final LruCache<Integer, String> cache = new LruCache<Integer, String>(48);
+
+                  Model(Source s) {
+                      src = s;
+                      size = s.size;
+                      pageCount = size == 0 ? 1 : (int) ((size + PAGE - 1) / PAGE);
+                  }
+
+                  void detect() throws IOException {
+                      byte[] s = src.read(0, 65536);
+                      int n = s.length;
+                      if (n >= 3 && (s[0] & 0xFF) == 0xEF && (s[1] & 0xFF) == 0xBB && (s[2] & 0xFF) == 0xBF) {
+                          mode = M_UTF8;
+                          bom = 3;
+                      } else if (n >= 2 && (s[0] & 0xFF) == 0xFF && (s[1] & 0xFF) == 0xFE) {
+                          mode = M_U16LE;
+                          bom = 2;
+                      } else if (n >= 2 && (s[0] & 0xFF) == 0xFE && (s[1] & 0xFF) == 0xFF) {
+                          mode = M_U16BE;
+                          bom = 2;
+                      } else {
+                          int nul = 0, ctrl = 0;
+                          for (int i = 0; i < n; i++) {
+                              int v = s[i] & 0xFF;
+                              if (v == 0) nul++;
+                              else if (v < 32 && v != 9 && v != 10 && v != 13 && v != 12 && v != 27) ctrl++;
+                          }
+                          if (nul > 0 || ctrl * 50 > n) mode = M_BIN;
+                          else mode = validUtf8(s, n) ? M_UTF8 : M_ANSI;
+                      }
+                      if (mode == M_U16LE || mode == M_U16BE) {
+                          crlf = true;
+                      } else {
+                          for (int i = 0; i + 1 < n; i++) {
+                              if (s[i] == 13 && s[i + 1] == 10) { crlf = true; break; }
+                          }
+                      }
+                  }
+
+                  static boolean validUtf8(byte[] s, int n) {
+                      CharsetDecoder d = StandardCharsets.UTF_8.newDecoder()
+                              .onMalformedInput(CodingErrorAction.REPORT)
+                              .onUnmappableCharacter(CodingErrorAction.REPORT);
+                      CoderResult r = d.decode(ByteBuffer.wrap(s, 0, n), CharBuffer.allocate(n + 1), false);
+                      return !r.isError();
+                  }
+
+                  String label() {
+                      switch (mode) {
+                          case M_UTF8: return bom > 0 ? "UTF-8 (BOM)" : "UTF-8 text";
+                          case M_U16LE: return "UTF-16 LE text";
+                          case M_U16BE: return "UTF-16 BE text";
+                          case M_ANSI: return "ANSI (Windows-1252) text";
+                          default: return "Binary - shown as raw bytes";
+                      }
+                  }
+
+                  /** Start offset of page i, snapped to the byte after a newline so lines stay whole. */
+                  long start(int i) throws IOException {
+                      if (i <= 0) return bom;
+                      long p = (long) i * PAGE;
+                      if (p >= size) return size;
+                      if (mode == M_U16LE || mode == M_U16BE) return p;
+                      byte[] b = src.read(p - 1, 2049);
+                      for (int k = 0; k < b.length; k++) {
+                          if (b[k] == 10) return p + k;
+                      }
+                      if (mode == M_UTF8) {
+                          int k = 1;
+                          while (k < b.length && k <= 3 && (b[k] & 0xC0) == 0x80) k++;
+                          return p - 1 + k;
+                      }
+                      return p;
+                  }
+
+                  String read(int i) {
+                      try {
+                          if (size == 0) return "";
+                          long s = start(i);
+                          long e = (i + 1 >= pageCount) ? size : start(i + 1);
+                          if (e <= s) return "";
+                          return decode(src.read(s, (int) (e - s)));
+                      } catch (IOException ex) {
+                          return "[read error: " + ex.getMessage() + "]";
+                      }
+                  }
+
+                  String page(int i) {
+                      String s = cache.get(i);
+                      if (s == null) {
+                          s = read(i);
+                          cache.put(i, s);
+                      }
+                      return s;
+                  }
+
+                  String decode(byte[] b) {
+                      String s;
+                      switch (mode) {
+                          case M_UTF8: s = new String(b, StandardCharsets.UTF_8); break;
+                          case M_U16LE: s = new String(b, StandardCharsets.UTF_16LE); break;
+                          case M_U16BE: s = new String(b, StandardCharsets.UTF_16BE); break;
+                          case M_ANSI: s = new String(b, WIN1252); break;
+                          default: return binary(b);
+                      }
+                      if (s.indexOf('\r') >= 0) s = s.replace("\r\n", "\n").replace('\r', '\n');
+                      return s;
+                  }
+
+                  /** Every byte becomes exactly one visible character, like Notepad showing an .exe. */
+                  static String binary(byte[] b) {
+                      char[] c = new char[b.length];
+                      for (int i = 0; i < b.length; i++) {
+                          int v = b[i] & 0xFF;
+                          char ch;
+                          if (v == 10 || v == 9) ch = (char) v;
+                          else if (v == 0) ch = '\u00B7';
+                          else if (v < 32) ch = (char) (0x2400 + v);
+                          else if (v == 127) ch = '\u2421';
+                          else if (v >= 128 && v < 160) ch = '\u00B7';
+                          else ch = (char) v;
+                          c[i] = ch;
+                      }
+                      return new String(c);
+                  }
+              }
+          }
+          JEOF
+
+      - name: Create signing key
+        run: |
+          keytool -genkeypair -v \
+            -keystore msnotepad/app/release.jks \
+            -storepass msnotepad -keypass msnotepad \
+            -alias msnotepad -keyalg RSA -keysize 2048 -validity 36500 \
+            -dname "CN=MS Notepad, O=MS Notepad, C=US"
+
+      - name: Build release APK
+        working-directory: msnotepad
+        run: gradle --no-daemon --stacktrace assembleRelease
+
+      - name: Collect APK
+        run: |
+          cp msnotepad/app/build/outputs/apk/release/app-release.apk MS-Notepad.apk
+          ls -lh MS-Notepad.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs MS-Notepad.apk || true
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MS-Notepad-apk
+          path: MS-Notepad.apk
+          if-no-files-found: error
+
+      - name: Publish APK as a release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ms-notepad-build-${{ github.run_number }}
+          name: MS Notepad build ${{ github.run_number }}
+          body: Signed APK of MS Notepad. Download MS-Notepad.apk and install it on your phone.
+          files: MS-Notepad.apk
