@@ -1,5 +1,15 @@
 name: Build Claude Automator APK
 
+# v1.8: updated for Claude Profiles v4.4
+#   - Handles the mandatory "Mark <account>" dialog (picks "Pending file / message", Save and leave)
+#   - Leaves the account with the app's own Back button instead of killing the app, then sets it back to FRESH
+#     through the card's three-dot menu ("Mark fresh")
+#   - Taps the "All" filter chip so the target account is never hidden by a Fresh/Pending/Used filter
+#   - Finds the account card even when its text is merged with the status pill / info lines
+#   - Scrolls the real account list (the filter chip row is horizontally scrollable and used to be picked by mistake)
+#   - Scans down, then back up, because the list scroll position is now remembered
+#   - Recovers if Claude Profiles was killed in the background while Gmail was open
+
 on:
   workflow_dispatch:
 
@@ -81,8 +91,8 @@ jobs:
                   applicationId = "com.personal.claudeautomator"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 8
-                  versionName = "1.7"
+                  versionCode = 9
+                  versionName = "1.8"
               }
 
               signingConfigs {
@@ -380,6 +390,7 @@ jobs:
           import kotlinx.coroutines.launch
           import kotlinx.coroutines.suspendCancellableCoroutine
           import kotlin.coroutines.resume
+          import kotlin.math.abs
 
           class AutomationService : AccessibilityService() {
 
@@ -403,7 +414,7 @@ jobs:
                   super.onServiceConnected()
                   AutomationState.serviceInstance = this
                   AutomationState.setServiceConnected(true)
-                  AutomationState.log("Accessibility service connected (v1.7)")
+                  AutomationState.log("Accessibility service connected (v1.8)")
                   setupOverlay()
               }
 
@@ -437,7 +448,7 @@ jobs:
                       }
 
                       val tv = TextView(this).apply {
-                          text = "Automator v1.7"
+                          text = "Automator v1.8"
                           setTextColor(Color.WHITE)
                           textSize = 12f
                           maxLines = 2
@@ -543,7 +554,7 @@ jobs:
                   stepGmailCopyMagicLink(cfg.gmailPackage, email)
 
                   setStatus("Acct $acctNum: Finishing Account $acctNum")
-                  stepClaudeFinishSignup(cfg.claudePackage, name)
+                  stepClaudeFinishSignup(cfg.claudePackage, name, acctNum)
 
                   setStatus("Acct $acctNum: Completed!")
               }
@@ -861,6 +872,230 @@ jobs:
               }
 
               // ------------------------------------------------------------------
+              // CLAUDE PROFILES v4.4 HELPERS
+              //  - mark dialog ("Mark <account>") that appears whenever an account is left
+              //  - filter chips (All / Fresh / Pending / Used)
+              //  - account cards (name + status pill + info lines, three-dot menu)
+              // ------------------------------------------------------------------
+
+              /** The app's own "Back" button (top-left). Ignores any "Back" inside the web page. */
+              private fun findAppBackButton(): AccessibilityNodeInfo? {
+                  val (screenW, screenH) = screenSize()
+                  return findBestNode { n ->
+                      if (!n.isVisibleToUser) return@findBestNode false
+                      val r = boundsOf(n)
+                      isReasonableControlRect(r, screenW, screenH) &&
+                          r.top < screenH * 0.22f &&
+                          r.left < screenW * 0.30f &&
+                          nodeTextMatchesExact(n, "Back")
+                  }
+              }
+
+              /**
+               * Answers the mandatory mark dialog if it is on screen: ticks "Pending file / message"
+               * and presses "Save and leave". Returns true when a dialog was found and dismissed.
+               * (The account is set back to FRESH afterwards via the card menu.)
+               */
+              private suspend fun handleMarkDialogIfPresent(timeoutMs: Long): Boolean {
+                  val seen = waitForBestNode(timeoutMs) { n ->
+                      n.isVisibleToUser && nodeTextMatchesExact(n, "Save and leave")
+                  } ?: return false
+                  AutomationState.log("Mark dialog detected; choosing 'Pending file / message'")
+
+                  for (attempt in 1..4) {
+                      val btn = findBestNode { n ->
+                          n.isVisibleToUser && nodeTextMatchesExact(n, "Save and leave")
+                      } ?: break   // dialog is gone
+                      if (btn.isEnabled) {
+                          clickOrTapNode(btn)
+                          delay(1000)
+                          continue
+                      }
+                      val opt = findBestNode { n ->
+                          n.isVisibleToUser && nodeTextMatchesContains(n, "Pending file")
+                      }
+                      if (opt != null) {
+                          val r = boundsOf(opt)
+                          tap(r.centerX().toFloat(), r.centerY().toFloat())
+                      }
+                      delay(600)
+                  }
+
+                  val stillThere = findBestNode { n ->
+                      n.isVisibleToUser && nodeTextMatchesExact(n, "Save and leave")
+                  } != null
+                  if (stillThere) error("Could not dismiss the 'Mark account' dialog")
+                  AutomationState.log("Mark dialog dismissed")
+                  return seen != null
+              }
+
+              /** Taps the "All" filter chip so no filter can hide the account we are looking for. */
+              private suspend fun ensureAllFilter() {
+                  val re = Regex("^All\\s*\\d+$")
+                  val chip = findBestNode { n ->
+                      n.isVisibleToUser && (
+                          re.matches(n.text?.toString()?.trim() ?: "") ||
+                              re.matches(n.contentDescription?.toString()?.trim() ?: "")
+                          )
+                  }
+                  if (chip != null) {
+                      clickOrTapNode(chip)
+                      delay(600)
+                  } else {
+                      AutomationState.log("'All' filter chip not found")
+                  }
+              }
+
+              /** Bottom edge of the filter chip row; account cards must be below it to be tappable. */
+              private fun listTopLimit(): Int {
+                  val (_, screenH) = screenSize()
+                  val re = Regex("^(All|Fresh|Pending|Used)\\s*\\d+$")
+                  val bottoms = allNodes()
+                      .filter { n -> n.isVisibleToUser && re.matches(n.text?.toString()?.trim() ?: "") }
+                      .map { boundsOf(it).bottom }
+                  return bottoms.maxOrNull() ?: (screenH * 0.14f).toInt()
+              }
+
+              private fun nodeMatchesRegex(n: AccessibilityNodeInfo, re: Regex): Boolean {
+                  val t = n.text?.toString() ?: ""
+                  val d = n.contentDescription?.toString() ?: ""
+                  return re.containsMatchIn(t) || re.containsMatchIn(d)
+              }
+
+              private fun visibleAccountSignature(): String {
+                  val re = Regex("Account\\s+\\d+")
+                  return allNodes()
+                      .filter { it.isVisibleToUser }
+                      .mapNotNull { re.find(combinedNodeText(it))?.value }
+                      .distinct()
+                      .joinToString("|")
+              }
+
+              /**
+               * Finds the card of "Account N" in the Profiles list. The card text is merged with its
+               * status pill / info lines, so this matches the START of the text and not the whole text.
+               * Scans down to the end of the list, then back up (the scroll position is now remembered).
+               */
+              private suspend fun findAccountCard(acctNum: Int): AccessibilityNodeInfo? {
+                  val re = Regex("(?:^|[\\n,]\\s*)Account\\s+$acctNum(?!\\d)")
+                  val (_, screenH) = screenSize()
+
+                  fun findNow(): AccessibilityNodeInfo? {
+                      val top = listTopLimit()
+                      return findBestNode { n ->
+                          val r = boundsOf(n)
+                          n.isVisibleToUser && !r.isEmpty &&
+                              r.top >= top &&
+                              r.bottom < (screenH * 0.88f) &&
+                              nodeMatchesRegex(n, re)
+                      }
+                  }
+
+                  findNow()?.let { return it }
+
+                  for (goDown in listOf(true, false)) {
+                      var lastSig: String? = null
+                      for (i in 0 until 30) {
+                          if (goDown) scrollListDown() else scrollListUp()
+                          delay(700)
+                          findNow()?.let { return it }
+                          val sig = visibleAccountSignature()
+                          if (sig == lastSig) break   // list did not move: end reached
+                          lastSig = sig
+                      }
+                  }
+                  return null
+              }
+
+              /** After leaving an account the app marks it. Put it back to FRESH through the card's three-dot menu. */
+              private suspend fun markAccountFresh(acctNum: Int) {
+                  ensureAllFilter()
+                  val card = findAccountCard(acctNum)
+                  if (card == null) {
+                      AutomationState.log("Could not find Account $acctNum card to mark it fresh")
+                      return
+                  }
+                  val cr = boundsOf(card)
+                  val (screenW, _) = screenSize()
+
+                  val menuBtn = allNodes()
+                      .filter { n -> n.isVisibleToUser && combinedNodeText(n).trim() == "\u22EE" }
+                      .minByOrNull { abs(boundsOf(it).centerY() - cr.centerY()) }
+
+                  if (menuBtn != null) {
+                      clickOrTapNode(menuBtn)
+                  } else {
+                      AutomationState.log("Three-dot button not found; tapping where it should be")
+                      tap(cr.right - screenW * 0.065f, cr.centerY().toFloat())
+                  }
+                  delay(800)
+
+                  val item = waitForBestNode(4_000) { n ->
+                      n.isVisibleToUser && nodeTextMatchesExact(n, "Mark fresh")
+                  }
+                  if (item == null) {
+                      AutomationState.log("'Mark fresh' menu item did not appear")
+                      return
+                  }
+                  if (!item.isEnabled) {
+                      AutomationState.log("Account $acctNum is already fresh")
+                      performGlobalAction(GLOBAL_ACTION_BACK)   // closes the open menu only
+                      delay(600)
+                      return
+                  }
+                  clickOrTapNode(item)
+                  delay(900)
+                  val after = findAccountCard(acctNum)
+                  val txt = if (after != null) combinedNodeText(after).replace("\n", " ").take(80) else "(card not visible)"
+                  AutomationState.log("Account $acctNum set to fresh: $txt")
+              }
+
+              /**
+               * Leaves the account with the app's own Back button (so the app's state stays consistent),
+               * answers the mark dialog, sets the account back to FRESH, then closes the app.
+               */
+              private suspend fun stepClaudeLeaveAccount(claudePkg: String, acctNum: Int) {
+                  if (currentPkg() != claudePkg) {
+                      launchApp(claudePkg)
+                      delay(1500)
+                  }
+                  dismissKeyboardIfOpen()
+
+                  val back = waitForBestNode(5_000) { n ->
+                      val (w, h) = screenSize()
+                      val r = boundsOf(n)
+                      n.isVisibleToUser && isReasonableControlRect(r, w, h) &&
+                          r.top < h * 0.22f && r.left < w * 0.30f &&
+                          nodeTextMatchesExact(n, "Back")
+                  }
+                  if (back == null) {
+                      AutomationState.log("App 'Back' button not found; closing the app instead")
+                      closeCurrentAppFromRecents()
+                      return
+                  }
+                  clickOrTapNode(back)
+                  delay(900)
+
+                  if (!handleMarkDialogIfPresent(4_000)) {
+                      AutomationState.log("No mark dialog appeared after Back")
+                  }
+
+                  waitForBestNode(8_000) { n ->
+                      nodeTextMatchesExact(n, "Accounts") || nodeTextMatchesContains(n, "+ Add account")
+                  }
+
+                  try {
+                      markAccountFresh(acctNum)
+                  } catch (e: CancellationException) {
+                      throw e
+                  } catch (e: Throwable) {
+                      AutomationState.log("Could not set Account $acctNum to fresh: ${e.message}")
+                  }
+
+                  closeCurrentAppFromRecents()
+              }
+
+              // ------------------------------------------------------------------
               // STEP 2: Claude Profiles - Open Account N, wait for sign-in page,
               //         write email ONCE, verify it, press keyboard Enter/Go. As soon
               //         as the page changes, move on. Fallback: "Continue with email".
@@ -869,57 +1104,47 @@ jobs:
                   launchApp(claudePkg)
                   delay(2000)
 
+                  // v4.4: an account that was left without a mark is asked about on the list screen.
+                  handleMarkDialogIfPresent(1_500)
+
                   if (findBestNode { nodeTextMatchesExact(it, "Accounts") } == null &&
-                      findBestNode { nodeTextMatchesExact(it, "Back") } != null
+                      findAppBackButton() != null
                   ) {
-                      findBestNode { nodeTextMatchesExact(it, "Back") }?.let { clickOrTapNode(it) }
+                      // Still inside an account (or Files/Rules): go back. Leaving an account opens the mark dialog.
+                      findAppBackButton()?.let { clickOrTapNode(it) }
                       delay(1200)
+                      handleMarkDialogIfPresent(3_000)
                   }
 
                   waitForBestNode(12_000) {
                       nodeTextMatchesExact(it, "Accounts") || nodeTextMatchesContains(it, "+ Add account")
                   } ?: error("Claude Profiles Accounts list did not open")
 
-                  val targetLabel = "Account $acctNum"
-                  var targetNode: AccessibilityNodeInfo? = null
-                  val (_, screenH) = screenSize()
+                  ensureAllFilter()
 
-                  for (attempt in 0 until 28) {
-                      val candidate = findBestNode { n ->
-                          val r = boundsOf(n)
-                          n.isVisibleToUser &&
-                              !r.isEmpty &&
-                              r.top > 0 &&
-                              r.bottom < (screenH * 0.85f) &&
-                              nodeTextMatchesExact(n, targetLabel)
-                      }
-                      if (candidate != null) {
-                          targetNode = candidate
-                          break
-                      }
-                      scrollListDown()
-                      delay(700)
-                  }
+                  var targetNode: AccessibilityNodeInfo? = findAccountCard(acctNum)
 
                   if (targetNode == null) {
-                      repeat(5) {
-                          if (targetNode != null) return@repeat
-                          val addBtn = findBestNode { nodeTextMatchesContains(it, "Add account") }
-                          if (addBtn != null) {
-                              clickOrTapNode(addBtn)
-                              delay(700)
-                              scrollListDown()
-                              delay(500)
-                              targetNode = findBestNode { n ->
-                                  val r = boundsOf(n)
-                                  n.isVisibleToUser && r.bottom < (screenH * 0.85f) && nodeTextMatchesExact(n, targetLabel)
-                              }
-                          }
+                      for (k in 1..5) {
+                          val addBtn = findBestNode { n ->
+                              n.isVisibleToUser && nodeTextMatchesContains(n, "Add account")
+                          } ?: break
+                          AutomationState.log("Account $acctNum is missing; adding an account (#$k)")
+                          clickOrTapNode(addBtn)
+                          delay(900)
+                          targetNode = findAccountCard(acctNum)
+                          if (targetNode != null) break
                       }
                   }
 
-                  requireNotNull(targetNode) { "Could not find '$targetLabel' in Accounts list" }
-                  clickOrTapNode(targetNode!!)
+                  val target = requireNotNull(targetNode) { "Could not find 'Account $acctNum' in Accounts list" }
+
+                  val cardText = combinedNodeText(target)
+                  if (cardText.contains("USED") || cardText.contains("PENDING")) {
+                      AutomationState.log("WARNING: Account $acctNum is not FRESH (${cardText.replace("\n", " ").take(60)})")
+                  }
+
+                  clickOrTapNode(target)
                   delay(2000)
 
                   waitForBestNode(25_000) { n ->
@@ -1281,6 +1506,8 @@ jobs:
               // STEP 4: Claude Profiles - Paste link & finish onboarding cleanly.
               //         "Chat home" only counts as DONE when no onboarding UI is
               //         visible and the chat has stayed stable for several seconds.
+              //         v1.8: then leaves through the app's Back button, answers the
+              //         mark dialog and sets the account back to FRESH.
               // ------------------------------------------------------------------
               private fun onboardingVisible(): Boolean {
                   val buttons = listOf(
@@ -1307,13 +1534,28 @@ jobs:
                       )
               } != null
 
-              private suspend fun stepClaudeFinishSignup(claudePkg: String, profileName: String) {
+              private suspend fun stepClaudeFinishSignup(claudePkg: String, profileName: String, acctNum: Int) {
                   launchApp(claudePkg)
                   delay(2000)
 
-                  val pasteLinkBtn = waitForBestNode(12_000) { n ->
+                  var pasteLinkBtn = waitForBestNode(5_000) { n ->
                       n.isVisibleToUser && nodeTextMatchesExact(n, "Paste link")
-                  } ?: error("Could not find 'Paste link' button in Claude Profiles")
+                  }
+
+                  if (pasteLinkBtn == null) {
+                      // The app was probably killed while Gmail was open and restarted on the list
+                      // (with the mark dialog for the account it was left in). Reopen Account N.
+                      AutomationState.log("'Paste link' not visible; app probably restarted. Reopening Account $acctNum")
+                      handleMarkDialogIfPresent(2_500)
+                      ensureAllFilter()
+                      val card = findAccountCard(acctNum) ?: error("Could not find 'Account $acctNum' to reopen it")
+                      clickOrTapNode(card)
+                      delay(2500)
+                      pasteLinkBtn = waitForBestNode(12_000) { n ->
+                          n.isVisibleToUser && nodeTextMatchesExact(n, "Paste link")
+                      }
+                  }
+                  requireNotNull(pasteLinkBtn) { "Could not find 'Paste link' button in Claude Profiles" }
                   clickOrTapNode(pasteLinkBtn)
                   delay(900)
 
@@ -1372,7 +1614,7 @@ jobs:
                           clickOrTapNode(setupLater)
                           AutomationState.log("Set up later tapped; finishing")
                           delay(4000)
-                          closeCurrentAppFromRecents()
+                          stepClaudeLeaveAccount(claudePkg, acctNum)
                           return
                       }
 
@@ -1493,7 +1735,7 @@ jobs:
                           if (System.currentTimeMillis() - chatHomeSince >= 6_000) {
                               AutomationState.log("Chat home stable, onboarding finished")
                               delay(1000)
-                              closeCurrentAppFromRecents()
+                              stepClaudeLeaveAccount(claudePkg, acctNum)
                               return
                           }
                       } else {
@@ -1682,13 +1924,34 @@ jobs:
                   }
               }
 
+              /**
+               * The big vertical list on screen. (Before v1.8 the SMALLEST scrollable was used, which in
+               * Profiles v4.4 is the horizontally scrolling filter chip row, so the list never moved.)
+               */
+              private fun largestScrollable(): AccessibilityNodeInfo? =
+                  allNodes()
+                      .filter { it.isScrollable && it.isVisibleToUser }
+                      .maxByOrNull { n ->
+                          val r = boundsOf(n)
+                          r.width().toLong() * r.height().toLong()
+                      }
+
               private suspend fun scrollListDown() {
-                  val scrollable = findBestNode { it.isScrollable && it.isVisibleToUser }
+                  val scrollable = largestScrollable()
                   if (scrollable != null && scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
                       return
                   }
                   val (w, h) = screenSize()
                   swipe(w * 0.5f, h * 0.75f, w * 0.5f, h * 0.28f, 360L)
+              }
+
+              private suspend fun scrollListUp() {
+                  val scrollable = largestScrollable()
+                  if (scrollable != null && scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) {
+                      return
+                  }
+                  val (w, h) = screenSize()
+                  swipe(w * 0.5f, h * 0.28f, w * 0.5f, h * 0.75f, 360L)
               }
 
               private suspend fun scrollDownSmall() {
@@ -1935,7 +2198,7 @@ jobs:
                       .verticalScroll(rememberScrollState()),
                   verticalArrangement = Arrangement.spacedBy(12.dp)
               ) {
-                  Text("Claude Automator v1.7", style = MaterialTheme.typography.headlineSmall)
+                  Text("Claude Automator v1.8", style = MaterialTheme.typography.headlineSmall)
 
                   Card(Modifier.fillMaxWidth()) {
                       Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2116,6 +2379,6 @@ jobs:
       - name: Publish release (direct .apk download)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: automator-v1.7-build-${{ github.run_number }}
-          name: Claude Automator v1.7 (build ${{ github.run_number }})
+          tag_name: automator-v1.8-build-${{ github.run_number }}
+          name: Claude Automator v1.8 (build ${{ github.run_number }})
           files: dist/ClaudeAutomator.apk
