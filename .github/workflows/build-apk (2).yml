@@ -1,7 +1,6 @@
 name: Build Claude Profiles APK
 
 # Run it from the "Actions" tab -> "Build Claude Profiles APK" -> "Run workflow".
-# v5.0: file bubbles (last download + pinned files), drag-drop onto the page, settings page.
 # v4.2: downloads are saved to the Downloads folder.
 # v4.1: file-pick fix (copies picked files into app cache). Same signing key, so it updates in place.
 # v4.0: uses GeckoView (Firefox's engine) instead of the system WebView.
@@ -86,8 +85,8 @@ jobs:
                   applicationId = "com.personal.claudeprofiles"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 16
-                  versionName = "5.0"
+                  versionCode = 15
+                  versionName = "4.2"
                   ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
               }
 
@@ -134,7 +133,6 @@ jobs:
               implementation("androidx.activity:activity-compose:1.9.3")
               implementation("androidx.core:core-ktx:1.15.0")
               implementation("org.mozilla.geckoview:$geckoArtifact:$geckoVersion")
-              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
           }
           EOF_FILE
           mkdir -p 'app/src/main'
@@ -144,7 +142,6 @@ jobs:
 
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
               <application
                   android:allowBackup="false"
@@ -539,7 +536,6 @@ jobs:
                               val done = android.content.ContentValues()
                               done.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
                               resolver.update(target, done, null, null)
-                              AppSettings.recordDownload(target.toString(), fileName)
                           } catch (e: Throwable) {
                               try { resolver.delete(target, null, null) } catch (e2: Throwable) { }
                               throw e
@@ -548,9 +544,7 @@ jobs:
                           val dir = ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
                               ?: throw java.io.IOException("no storage")
                           dir.mkdirs()
-                          val outFile = java.io.File(dir, fileName)
-                          outFile.outputStream().use { o -> body.use { i -> i.copyTo(o) } }
-                          AppSettings.recordDownload(Uri.fromFile(outFile).toString(), fileName)
+                          java.io.File(dir, fileName).outputStream().use { o -> body.use { i -> i.copyTo(o) } }
                       }
                       say("Saved to Downloads: $fileName")
                   } catch (e: Throwable) {
@@ -565,7 +559,6 @@ jobs:
                   super.onCreate(savedInstanceState)
                   enableEdgeToEdge()
                   val store = Store(applicationContext)
-                  AppSettings.init(applicationContext)
                   setContent {
                       MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                           Surface(Modifier.fillMaxSize()) { App(store) }
@@ -581,9 +574,7 @@ jobs:
               var openId by remember { mutableStateOf<String?>(null) }
               val open = accounts.firstOrNull { it.id == openId }
 
-              if (AppSettings.showSettings) {
-                  SettingsScreen()
-              } else if (open != null) {
+              if (open != null) {
                   AccountScreen(open, onClose = { openId = null })
               } else {
                   ListScreen(
@@ -620,7 +611,7 @@ jobs:
               var deleting by remember { mutableStateOf<Account?>(null) }
 
               Scaffold(
-                  topBar = { TopAppBar(title = { Text("Accounts") }, actions = { TextButton(onClick = { AppSettings.showSettings = true }) { Text("Settings") } }) },
+                  topBar = { TopAppBar(title = { Text("Accounts") }) },
                   floatingActionButton = {
                       ExtendedFloatingActionButton(onClick = onAdd) { Text("+ Add account") }
                   }
@@ -737,7 +728,7 @@ jobs:
                           color = MaterialTheme.colorScheme.onSurfaceVariant
                       )
                   }
-                  AccountWeb(
+                  GeckoAccount(
                       account = account,
                       sessionHolder = sessionHolder,
                       modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -923,7 +914,6 @@ jobs:
                               session: GeckoSession,
                               prompt: GeckoSession.PromptDelegate.FilePrompt
                           ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
-                              DropBridge.handleArmed(ctx.applicationContext, prompt)?.let { return it }
                               try {
                                   pendingResult[0]?.complete(pendingPrompt[0]?.dismiss())
                               } catch (e: Throwable) { }
@@ -942,7 +932,7 @@ jobs:
                       }
 
                       s.open(runtime)
-                      DropBridge.attach(runtime, s, setStatus) { s.loadUri(HOME_URL) }
+                      s.loadUri(HOME_URL)
                       Result.success(s)
                   } catch (e: Throwable) {
                       Result.failure<GeckoSession>(e)
@@ -983,14 +973,6 @@ jobs:
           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
           EOF_FILE
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-
-      - name: Add bubble feature files
-        run: |
-          set -e
-          P="$RUNNER_TEMP/proj/app/src/main"
-          cp extra/Bubbles.kt "$P/java/com/personal/claudeprofiles/Bubbles.kt"
-          mkdir -p "$P/assets/ext"
-          cp extra/ext/manifest.json extra/ext/drop.js "$P/assets/ext/"
 
       - name: Build release APK (GeckoView, newest first, older as fallback)
         working-directory: ${{ runner.temp }}/proj
