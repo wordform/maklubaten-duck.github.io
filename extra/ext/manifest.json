@@ -1,0 +1,12 @@
+{
+  "manifest_version": 2,
+  "name": "Callistra file dropper",
+  "version": "1.0",
+  "browser_specific_settings": { "gecko": { "id": "dropper@callistra.local" } },
+  "content_scripts": [{
+    "matches": ["https://claude.ai/*", "https://*.claude.ai/*"],
+    "js": ["drop.js"],
+    "run_at": "document_start"
+  }],
+  "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons"]
+}
