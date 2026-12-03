@@ -1,0 +1,654 @@
+name: Build Recent Files APK
+
+# Put this file at .github/workflows/build.yml in an (empty) repo.
+# It generates the entire Android project, builds it, and uploads the APK as an artifact.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Generate project files
+        run: |
+          mkdir -p app/src/main/java/com/example/recentfiles
+          mkdir -p app/src/main/res/values app/src/main/res/xml app/src/main/res/drawable
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "RecentFiles"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.example.recentfiles"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.example.recentfiles"
+                  minSdk = 30
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release { isMinifyEnabled = false }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.activity:activity-compose:1.9.3")
+              implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+              implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.material:material-icons-core")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <!-- Needed to see every non-media file (downloads, zips, apks, pdfs...) -->
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_folder"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.App">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <!-- Quick Settings tile (next to Wi-Fi, Data, Location...) -->
+                  <service
+                      android:name=".FileManagerTileService"
+                      android:exported="true"
+                      android:icon="@drawable/ic_folder"
+                      android:label="@string/tile_label"
+                      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+                      <intent-filter>
+                          <action android:name="android.service.quicksettings.action.QS_TILE" />
+                      </intent-filter>
+                  </service>
+
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${applicationId}.fileprovider"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="app_name">Recent Files</string>
+              <string name="tile_label">Files</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/values/themes.xml <<'EOF'
+          <resources>
+              <style name="Theme.App" parent="android:Theme.Material.Light.NoActionBar" />
+          </resources>
+          EOF
+
+          cat > app/src/main/res/xml/file_paths.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <root-path name="root" path="." />
+          </paths>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_folder.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFB300"
+                  android:pathData="M10,4H4C2.9,4 2,4.9 2,6v12c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2V8c0,-1.1 -0.9,-2 -2,-2h-8l-2,-2z" />
+          </vector>
+          EOF
+
+          cat > app/src/main/java/com/example/recentfiles/FileScanner.kt <<'EOF'
+          package com.example.recentfiles
+
+          import android.os.Environment
+          import java.io.File
+          import java.util.PriorityQueue
+
+          data class RecentFile(
+              val path: String,
+              val name: String,
+              val size: Long,
+              val modified: Long,
+              val ext: String
+          )
+
+          object FileScanner {
+
+              val root: File get() = Environment.getExternalStorageDirectory()
+
+              /**
+               * Walks all of internal storage and returns the newest [limit] files,
+               * newest first. Skips the top-level /Android folder and hidden items.
+               */
+              fun scan(limit: Int = 500): List<RecentFile> {
+                  val androidDir = File(root, "Android")
+                  val heap = PriorityQueue<RecentFile>(compareBy { it.modified })
+
+                  root.walkTopDown()
+                      .onEnter { dir -> dir != androidDir && !dir.name.startsWith(".") }
+                      .forEach { f ->
+                          if (!f.isFile || f.name.startsWith(".")) return@forEach
+                          val modified = f.lastModified()
+                          if (heap.size >= limit && modified <= heap.peek()!!.modified) return@forEach
+                          heap.add(
+                              RecentFile(
+                                  path = f.absolutePath,
+                                  name = f.name,
+                                  size = f.length(),
+                                  modified = modified,
+                                  ext = f.extension
+                              )
+                          )
+                          if (heap.size > limit) heap.poll()
+                      }
+
+                  return heap.sortedByDescending { it.modified }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/recentfiles/Opener.kt <<'EOF'
+          package com.example.recentfiles
+
+          import android.app.DownloadManager
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.provider.DocumentsContract
+          import android.webkit.MimeTypeMap
+          import android.widget.Toast
+          import androidx.core.content.FileProvider
+          import java.io.File
+
+          /** Opens things with Android's built-in DocumentsUI (the default "Files" app), never Google Files. */
+          object Opener {
+              private const val EXT_DOCS = "com.android.externalstorage.documents"
+              private val DOCS_UI = listOf("com.google.android.documentsui", "com.android.documentsui")
+
+              private fun start(ctx: Context, intent: Intent): Boolean = try {
+                  ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  true
+              } catch (e: Exception) {
+                  false
+              }
+
+              private fun viewInDocumentsUi(ctx: Context, uri: Uri, type: String): Boolean {
+                  for (pkg in DOCS_UI) {
+                      val i = Intent(Intent.ACTION_VIEW).setDataAndType(uri, type).setPackage(pkg)
+                      if (start(ctx, i)) return true
+                  }
+                  return false
+              }
+
+              /** [relPath] is relative to internal storage, e.g. "Download" or "" for the root. */
+              fun openFolder(ctx: Context, relPath: String) {
+                  val ok = if (relPath.isEmpty()) {
+                      viewInDocumentsUi(
+                          ctx,
+                          DocumentsContract.buildRootUri(EXT_DOCS, "primary"),
+                          DocumentsContract.Root.MIME_TYPE_ITEM
+                      )
+                  } else {
+                      viewInDocumentsUi(
+                          ctx,
+                          DocumentsContract.buildDocumentUri(EXT_DOCS, "primary:$relPath"),
+                          DocumentsContract.Document.MIME_TYPE_DIR
+                      )
+                  }
+                  if (ok) return
+                  if (start(ctx, Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))) return
+                  if (start(ctx, Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*"))) return
+                  Toast.makeText(ctx, "No system file manager found", Toast.LENGTH_SHORT).show()
+              }
+
+              fun showInFolder(ctx: Context, path: String) {
+                  val parent = File(path).parentFile ?: return
+                  val rel = parent.relativeTo(FileScanner.root).path
+                  openFolder(ctx, rel)
+              }
+
+              private fun uriFor(ctx: Context, path: String): Uri =
+                  FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", File(path))
+
+              private fun mimeOf(path: String): String {
+                  val ext = File(path).extension.lowercase()
+                  return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+              }
+
+              fun openFile(ctx: Context, path: String) {
+                  val i = Intent(Intent.ACTION_VIEW)
+                      .setDataAndType(uriFor(ctx, path), mimeOf(path))
+                      .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  val chooser = Intent.createChooser(i, "Open with")
+                  if (!start(ctx, chooser)) {
+                      Toast.makeText(ctx, "No app can open this file", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              fun shareFile(ctx: Context, path: String) {
+                  val i = Intent(Intent.ACTION_SEND)
+                      .setType(mimeOf(path))
+                      .putExtra(Intent.EXTRA_STREAM, uriFor(ctx, path))
+                      .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  start(ctx, Intent.createChooser(i, "Share"))
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/recentfiles/FileManagerTileService.kt <<'EOF'
+          package com.example.recentfiles
+
+          import android.app.PendingIntent
+          import android.content.Intent
+          import android.os.Build
+          import android.service.quicksettings.Tile
+          import android.service.quicksettings.TileService
+
+          /** Quick Settings tile that opens the app (Recent tab first). */
+          class FileManagerTileService : TileService() {
+
+              override fun onStartListening() {
+                  qsTile?.apply {
+                      state = Tile.STATE_INACTIVE
+                      updateTile()
+                  }
+              }
+
+              override fun onClick() {
+                  val intent = Intent(this, MainActivity::class.java)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      val pi = PendingIntent.getActivity(
+                          this, 0, intent,
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                      startActivityAndCollapse(pi)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      startActivityAndCollapse(intent)
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/recentfiles/MainActivity.kt <<'EOF'
+          package com.example.recentfiles
+
+          import android.app.StatusBarManager
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.drawable.Icon
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Environment
+          import android.provider.Settings
+          import android.text.format.Formatter
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import android.os.Bundle
+          import androidx.compose.foundation.ExperimentalFoundationApi
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.combinedClickable
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.isSystemInDarkTheme
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.automirrored.filled.List
+          import androidx.compose.material.icons.filled.Home
+          import androidx.compose.material.icons.filled.Refresh
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.lifecycle.Lifecycle
+          import androidx.lifecycle.compose.LifecycleEventEffect
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Calendar
+          import java.util.Date
+          import java.util.Locale
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  enableEdgeToEdge()
+                  setContent { AppTheme { App() } }
+              }
+          }
+
+          @Composable
+          fun AppTheme(content: @Composable () -> Unit) {
+              val dark = isSystemInDarkTheme()
+              val ctx = LocalContext.current
+              val scheme = when {
+                  Build.VERSION.SDK_INT >= 31 ->
+                      if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
+                  dark -> darkColorScheme()
+                  else -> lightColorScheme()
+              }
+              MaterialTheme(colorScheme = scheme, content = content)
+          }
+
+          private fun dayLabel(t: Long): String {
+              val today = Calendar.getInstance().apply {
+                  set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0)
+                  set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+              }.timeInMillis
+              return when {
+                  t >= today -> "Today"
+                  t >= today - 86_400_000L -> "Yesterday"
+                  else -> SimpleDateFormat("EEE, d MMM yyyy", Locale.getDefault()).format(Date(t))
+              }
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun App() {
+              var tab by remember { mutableIntStateOf(0) } // 0 = Recent (startup tab)
+              var hasAccess by remember { mutableStateOf(Environment.isExternalStorageManager()) }
+              var refreshKey by remember { mutableIntStateOf(0) }
+              var files by remember { mutableStateOf<List<RecentFile>>(emptyList()) }
+              var loading by remember { mutableStateOf(false) }
+
+              LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                  hasAccess = Environment.isExternalStorageManager()
+                  refreshKey++
+              }
+
+              LaunchedEffect(hasAccess, refreshKey) {
+                  if (hasAccess) {
+                      loading = true
+                      files = withContext(Dispatchers.IO) { FileScanner.scan() }
+                      loading = false
+                  }
+              }
+
+              Scaffold(
+                  topBar = {
+                      TopAppBar(
+                          title = { Text(if (tab == 0) "Recent" else "Folders") },
+                          actions = {
+                              IconButton(onClick = { refreshKey++ }) {
+                                  Icon(Icons.Default.Refresh, contentDescription = "Refresh")
+                              }
+                          }
+                      )
+                  },
+                  bottomBar = {
+                      NavigationBar {
+                          NavigationBarItem(
+                              selected = tab == 0, onClick = { tab = 0 },
+                              icon = { Icon(Icons.AutoMirrored.Filled.List, null) },
+                              label = { Text("Recent") }
+                          )
+                          NavigationBarItem(
+                              selected = tab == 1, onClick = { tab = 1 },
+                              icon = { Icon(Icons.Default.Home, null) },
+                              label = { Text("Folders") }
+                          )
+                      }
+                  }
+              ) { pad ->
+                  Box(Modifier.padding(pad).fillMaxSize()) {
+                      when {
+                          tab == 1 -> FoldersTab()
+                          !hasAccess -> PermissionGate()
+                          else -> RecentTab(files, loading)
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun PermissionGate() {
+              val ctx = LocalContext.current
+              Column(
+                  Modifier.fillMaxSize().padding(32.dp),
+                  verticalArrangement = Arrangement.Center,
+                  horizontalAlignment = Alignment.CenterHorizontally
+              ) {
+                  Text("All files access needed", style = MaterialTheme.typography.titleLarge)
+                  Spacer(Modifier.height(12.dp))
+                  Text(
+                      "To list every recent download and created file (not just photos and videos), " +
+                          "allow \"All files access\" for this app."
+                  )
+                  Spacer(Modifier.height(20.dp))
+                  Button(onClick = {
+                      val pkg = Uri.parse("package:${ctx.packageName}")
+                      try {
+                          ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, pkg))
+                      } catch (e: Exception) {
+                          ctx.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                      }
+                  }) { Text("Grant access") }
+              }
+          }
+
+          @OptIn(ExperimentalFoundationApi::class)
+          @Composable
+          fun RecentTab(files: List<RecentFile>, loading: Boolean) {
+              val ctx = LocalContext.current
+              if (files.isEmpty()) {
+                  Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                      if (loading) CircularProgressIndicator() else Text("No recent files")
+                  }
+                  return
+              }
+              val grouped = remember(files) { files.groupBy { dayLabel(it.modified) } }
+              val rootPath = remember { FileScanner.root.absolutePath }
+
+              LazyColumn(Modifier.fillMaxSize()) {
+                  grouped.forEach { (label, list) ->
+                      item(key = "h_$label") {
+                          Text(
+                              label,
+                              style = MaterialTheme.typography.labelLarge,
+                              color = MaterialTheme.colorScheme.primary,
+                              modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp)
+                          )
+                      }
+                      items(list, key = { it.path }) { f ->
+                          var menu by remember { mutableStateOf(false) }
+                          val folder = File(f.path).parent.orEmpty()
+                              .removePrefix(rootPath).trimStart('/').ifEmpty { "Internal storage" }
+                          Box {
+                              ListItem(
+                                  modifier = Modifier.combinedClickable(
+                                      onClick = { Opener.openFile(ctx, f.path) },
+                                      onLongClick = { menu = true }
+                                  ),
+                                  leadingContent = {
+                                      Box(
+                                          Modifier.size(42.dp).background(
+                                              MaterialTheme.colorScheme.primaryContainer,
+                                              RoundedCornerShape(10.dp)
+                                          ),
+                                          contentAlignment = Alignment.Center
+                                      ) {
+                                          Text(
+                                              f.ext.take(4).uppercase().ifEmpty { "•" },
+                                              fontSize = 11.sp,
+                                              color = MaterialTheme.colorScheme.onPrimaryContainer
+                                          )
+                                      }
+                                  },
+                                  headlineContent = {
+                                      Text(f.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                  },
+                                  supportingContent = {
+                                      Text(
+                                          Formatter.formatShortFileSize(ctx, f.size) + " · " + folder,
+                                          maxLines = 1, overflow = TextOverflow.Ellipsis
+                                      )
+                                  }
+                              )
+                              DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                  DropdownMenuItem(
+                                      text = { Text("Show in folder") },
+                                      onClick = { menu = false; Opener.showInFolder(ctx, f.path) }
+                                  )
+                                  DropdownMenuItem(
+                                      text = { Text("Share") },
+                                      onClick = { menu = false; Opener.shareFile(ctx, f.path) }
+                                  )
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun FoldersTab() {
+              val ctx = LocalContext.current
+              val folders = listOf(
+                  "Internal storage" to "",
+                  "Download" to "Download",
+                  "Documents" to "Documents",
+                  "DCIM" to "DCIM",
+                  "Pictures" to "Pictures",
+                  "Movies" to "Movies",
+                  "Music" to "Music"
+              )
+              LazyColumn(Modifier.fillMaxSize()) {
+                  item {
+                      Text(
+                          "Opens in Android's built-in file manager",
+                          style = MaterialTheme.typography.bodySmall,
+                          modifier = Modifier.padding(16.dp)
+                      )
+                  }
+                  items(folders) { (label, rel) ->
+                      ListItem(
+                          modifier = Modifier.clickable { Opener.openFolder(ctx, rel) },
+                          headlineContent = { Text(label) }
+                      )
+                  }
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      item {
+                          Spacer(Modifier.height(16.dp))
+                          Button(
+                              onClick = { requestTile(ctx) },
+                              modifier = Modifier.padding(horizontal = 16.dp)
+                          ) { Text("Add Quick Settings tile") }
+                      }
+                  }
+              }
+          }
+
+          private fun requestTile(ctx: Context) {
+              if (Build.VERSION.SDK_INT < 33) return
+              val sbm = ctx.getSystemService(StatusBarManager::class.java)
+              sbm.requestAddTileService(
+                  ComponentName(ctx, FileManagerTileService::class.java),
+                  "Files",
+                  Icon.createWithResource(ctx, R.drawable.ic_folder),
+                  ctx.mainExecutor
+              ) { }
+          }
+          EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RecentFiles-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
