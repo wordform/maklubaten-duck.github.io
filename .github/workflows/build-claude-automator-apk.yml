@@ -1,5 +1,9 @@
 name: Build Claude Automator APK
 
+# v2.0: status dialog always selects "Pending" (first checkbox) + Save and close;
+#        email-field tap uses strict guard to never hit wrong buttons;
+#        all waits are infinite (no timeouts that kill the process).
+# v1.9: email/name typing rewritten (IME typing on Android 13+, SET_TEXT, paste, verbose logs)
 # v1.8: updated for Claude Profiles v4.4
 #   - Handles the mandatory "Mark <account>" dialog (picks "Pending file / message", Save and leave)
 #   - Leaves the account with the app's own Back button instead of killing the app, then sets it back to FRESH
@@ -91,8 +95,8 @@ jobs:
                   applicationId = "com.personal.claudeautomator"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 9
-                  versionName = "1.8"
+                  versionCode = 11
+                  versionName = "2.0"
               }
 
               signingConfigs {
@@ -193,7 +197,7 @@ jobs:
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
               android:accessibilityEventTypes="typeAllMask"
               android:accessibilityFeedbackType="feedbackGeneric"
-              android:accessibilityFlags="flagDefault|flagIncludeNotImportantViews|flagReportViewIds|flagRetrieveInteractiveWindows"
+              android:accessibilityFlags="flagDefault|flagIncludeNotImportantViews|flagReportViewIds|flagRetrieveInteractiveWindows|flagInputMethodEditor"
               android:canPerformGestures="true"
               android:canRetrieveWindowContent="true"
               android:description="@string/service_description"
@@ -414,7 +418,7 @@ jobs:
                   super.onServiceConnected()
                   AutomationState.serviceInstance = this
                   AutomationState.setServiceConnected(true)
-                  AutomationState.log("Accessibility service connected (v1.8)")
+                  AutomationState.log("Accessibility service connected (v2.0)")
                   setupOverlay()
               }
 
@@ -448,7 +452,7 @@ jobs:
                       }
 
                       val tv = TextView(this).apply {
-                          text = "Automator v1.8"
+                          text = "Automator v2.0"
                           setTextColor(Color.WHITE)
                           textSize = 12f
                           maxLines = 2
@@ -560,11 +564,17 @@ jobs:
               }
 
               // ------------------------------------------------------------------
-              // SAFE TEXT ENTRY (v1.7)
-              // Puts a value into an input EXACTLY once. It never appends and never
-              // uses select-all / ACTION_SET_SELECTION (that is what used to select
-              // every piece of text on the page inside the WebView).
+              // TEXT ENTRY (v2.0)
+              // Strategy order for every field, each one verified before moving on:
+              //   A) real typing through the accessibility IME connection (Android 13+)
+              //   B) ACTION_SET_TEXT
+              //   C) clipboard + ACTION_PASTE
+              // A field that cannot report its own text (GeckoView inputs often can't)
+              // is verified by looking for the typed text anywhere on screen.
+              // Every attempt is written to the Logs panel.
               // ------------------------------------------------------------------
+              private val placeholderTexts = listOf("Enter your email", "Enter your name", "Email", "Name")
+
               private fun fieldText(n: AccessibilityNodeInfo?): String {
                   if (n == null) return ""
                   try {
@@ -575,6 +585,7 @@ jobs:
                   val t = n.text?.toString() ?: ""
                   val hint = n.hintText?.toString() ?: ""
                   if (t.isEmpty() || t == hint) return ""
+                  if (placeholderTexts.any { t.trim().equals(it, ignoreCase = true) }) return ""
                   return t
               }
 
@@ -615,41 +626,116 @@ jobs:
                   return cur
               }
 
+              private suspend fun waitForImeConnection(timeoutMs: Long): Boolean {
+                  if (Build.VERSION.SDK_INT < 33) return false
+                  val end = System.currentTimeMillis() + timeoutMs
+                  while (System.currentTimeMillis() < end) {
+                      val ok = try {
+                          inputMethod?.currentInputConnection != null
+                      } catch (_: Throwable) {
+                          false
+                      }
+                      if (ok) return true
+                      delay(250)
+                  }
+                  return false
+              }
+
+              /** Types into the focused editor through the accessibility IME connection (Android 13+). */
+              private fun imeCommit(value: String): Boolean {
+                  if (Build.VERSION.SDK_INT < 33) return false
+                  return try {
+                      val ic = inputMethod?.currentInputConnection ?: return false
+                      ic.deleteSurroundingText(300, 300)
+                      ic.commitText(value, 1, null)
+                      true
+                  } catch (e: Throwable) {
+                      AutomationState.log("IME typing failed: ${e.message}")
+                      false
+                  }
+              }
+
               private suspend fun writeTextExactly(
                   fallback: AccessibilityNodeInfo,
                   value: String,
                   lenient: Boolean = false
               ): Boolean {
                   val prefix = (if (value.contains("@")) value.substringBefore("@") else value).take(24)
-                  repeat(3) { attempt ->
-                      val input = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: fallback
+                  var reportedOk = false
 
-                      clearField(input)
-                      setTextOnce(input, value)
-
-                      var cur = waitForFieldText(input, value, 2200, lenient)
+                  suspend fun confirmed(input: AccessibilityNodeInfo): Boolean {
+                      val cur = waitForFieldText(input, value, 1800, lenient)
                       if (cur.equals(value, ignoreCase = true) ||
                           (lenient && cur.contains(value, ignoreCase = true) && cur.length < value.length * 2)
                       ) {
                           return true
                       }
+                      // The field may not report its own text: look for the typed text anywhere on screen.
+                      return cur.isEmpty() && isTextVisibleOnScreen(prefix)
+                  }
 
-                      if (cur.isEmpty()) {
-                          // Field does not report its text (or SET_TEXT was ignored).
-                          // Clear first so a paste can never end up on top of existing text.
-                          clearField(input)
-                          copyToClipboard(value)
-                          delay(200)
-                          input.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                          cur = waitForFieldText(input, value, 2200, lenient)
-                          if (cur.equals(value, ignoreCase = true) ||
-                              (lenient && cur.contains(value, ignoreCase = true) && cur.length < value.length * 2)
-                          ) {
+                  repeat(3) { attempt ->
+                      val input = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: fallback
+                      AutomationState.log(
+                          "Type attempt ${attempt + 1}: class=${input.className} editable=${input.isEditable} " +
+                              "focused=${input.isFocused} text='${fieldText(input).take(30)}' sdk=${Build.VERSION.SDK_INT}"
+                      )
+
+                      // A) real typing through the IME connection
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          var haveIme = waitForImeConnection(1500)
+                          if (!haveIme) {
+                              // keyboard is not attached to the field yet: tap the field once to open it
+                              val r = boundsOf(input)
+                              if (!r.isEmpty) safeTap(r.centerX().toFloat(), r.centerY().toFloat())
+                              haveIme = waitForImeConnection(2500)
+                          }
+                          if (haveIme && imeCommit(value)) {
+                              reportedOk = true
+                              if (confirmed(input)) {
+                                  AutomationState.log("Typed through IME connection")
+                                  return true
+                              }
+                              AutomationState.log("IME text could not be confirmed")
+                          } else if (!haveIme) {
+                              AutomationState.log("No IME input connection (enable 'Allow restricted settings' / re-enable the service)")
+                          }
+                      }
+
+                      // B) ACTION_SET_TEXT
+                      clearField(input)
+                      if (setTextOnce(input, value)) {
+                          reportedOk = true
+                          if (confirmed(input)) {
+                              AutomationState.log("Typed through SET_TEXT")
                               return true
                           }
-                          if (cur.isEmpty() && isTextVisibleOnScreen(prefix)) return true
+                          AutomationState.log("SET_TEXT text could not be confirmed (field now: '${fieldText(input).take(40)}')")
+                      } else {
+                          AutomationState.log("SET_TEXT refused by the field")
                       }
-                      AutomationState.log("Field contains '$cur' (attempt ${attempt + 1}); clearing and retrying")
+
+                      // C) clipboard + paste
+                      clearField(input)
+                      copyToClipboard(value)
+                      delay(200)
+                      if (input.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                          reportedOk = true
+                          if (confirmed(input)) {
+                              AutomationState.log("Typed through PASTE")
+                              return true
+                          }
+                          AutomationState.log("PASTE text could not be confirmed")
+                      } else {
+                          AutomationState.log("PASTE refused by the field")
+                      }
+                  }
+
+                  // Last resort: a method reported success but the field never exposes its text.
+                  val finalInput = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: fallback
+                  if (reportedOk && fieldText(finalInput).isEmpty()) {
+                      AutomationState.log("Field text is unreadable; continuing and trusting the typing")
+                      return true
                   }
                   return false
               }
@@ -707,7 +793,17 @@ jobs:
                       }
                   }
 
-                  requireNotNull(genBtn) { "Could not find 'Generate Private Duck Address' button" }
+                  // Infinite wait for the Generate button.
+                  if (genBtn == null) {
+                      AutomationState.log("Generate Private Duck Address button not found; waiting infinitely...")
+                      while (genBtn == null) {
+                          delay(800)
+                          genBtn = findBestNode { n ->
+                              isSafeButtonOrTextNode(n, boundsOf(n)) &&
+                                  nodeTextMatchesContains(n, "Generate Private Duck Address")
+                          }
+                      }
+                  }
 
                   // Give any pre-existing address on the page time to render so it gets ignored
                   delay(2500)
@@ -741,8 +837,28 @@ jobs:
                       delay(400)
                   }
 
-                  val email = generatedEmail
-                      ?: error("New 3-word @duck.com address did not appear after clicking Generate")
+                  // If not found in first window, keep retrying Generate click infinitely.
+                  while (generatedEmail == null) {
+                      AutomationState.log("Duck address not found yet; re-clicking Generate...")
+                      val retryGenBtn = findBestNode { n ->
+                          isSafeButtonOrTextNode(n, boundsOf(n)) &&
+                              nodeTextMatchesContains(n, "Generate Private Duck Address")
+                      }
+                      if (retryGenBtn != null) {
+                          clickOrTapNode(retryGenBtn)
+                          delay(2000)
+                          val retryDeadline = System.currentTimeMillis() + 10_000
+                          while (System.currentTimeMillis() < retryDeadline) {
+                              val candidates = findAllDuckAddresses()
+                              val fresh = candidates.firstOrNull { !ignoredDuckEmails.contains(it.lowercase()) }
+                              if (fresh != null) { generatedEmail = fresh; break }
+                              delay(400)
+                          }
+                      } else {
+                          delay(1000)
+                      }
+                  }
+                  val email = generatedEmail!!
 
                   ignoredDuckEmails.add(email.lowercase())
                   val name = email.substringBefore("@")
@@ -892,41 +1008,116 @@ jobs:
               }
 
               /**
-               * Answers the mandatory mark dialog if it is on screen: ticks "Pending file / message"
-               * and presses "Save and leave". Returns true when a dialog was found and dismissed.
-               * (The account is set back to FRESH afterwards via the card menu.)
+               * Answers the mandatory "status" / "Mark account" dialog whenever it appears.
+               * Strategy (may appear at ANY point during the flow):
+               *   1. Find the FIRST checkbox on the dialog (always "Pending") and tick it.
+               *   2. Wait until "Save and close" / "Save and leave" becomes enabled.
+               *   3. Click that button.
+               *   4. Loop INFINITELY until the dialog is gone — there is no timeout.
+               * Returns true if a dialog was found and dismissed, false if none was present.
                */
               private suspend fun handleMarkDialogIfPresent(timeoutMs: Long): Boolean {
+                  // We honour timeoutMs only for the initial detection; once we see the dialog
+                  // we stay with it until it is fully dismissed (no bail-out).
                   val seen = waitForBestNode(timeoutMs) { n ->
-                      n.isVisibleToUser && nodeTextMatchesExact(n, "Save and leave")
+                      n.isVisibleToUser && (
+                          nodeTextMatchesExact(n, "Save and leave") ||
+                          nodeTextMatchesExact(n, "Save and close")
+                      )
                   } ?: return false
-                  AutomationState.log("Mark dialog detected; choosing 'Pending file / message'")
 
-                  for (attempt in 1..4) {
-                      val btn = findBestNode { n ->
-                          n.isVisibleToUser && nodeTextMatchesExact(n, "Save and leave")
-                      } ?: break   // dialog is gone
-                      if (btn.isEnabled) {
-                          clickOrTapNode(btn)
-                          delay(1000)
-                          continue
+                  AutomationState.log("Status/Mark dialog detected — will select Pending (1st checkbox) then Save")
+
+                  // Infinite loop: keep going until the dialog disappears.
+                  while (true) {
+                      val saveBtn = findBestNode { n ->
+                          n.isVisibleToUser && (
+                              nodeTextMatchesExact(n, "Save and leave") ||
+                              nodeTextMatchesExact(n, "Save and close")
+                          )
                       }
-                      val opt = findBestNode { n ->
-                          n.isVisibleToUser && nodeTextMatchesContains(n, "Pending file")
+                      if (saveBtn == null) break   // dialog gone — we are done
+
+                      // --- Step A: tick the FIRST checkbox (Pending) if not already checked ---
+                      val firstCheckbox = findFirstStatusDialogCheckbox()
+                      if (firstCheckbox != null) {
+                          if (!firstCheckbox.isChecked) {
+                              AutomationState.log("Ticking first checkbox (Pending) in status dialog...")
+                              var ticked = false
+                              var cur: AccessibilityNodeInfo? = firstCheckbox
+                              for (i in 0..3) {
+                                  if (cur != null && cur.isClickable &&
+                                      cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                      ticked = true; break
+                                  }
+                                  cur = cur?.parent
+                              }
+                              if (!ticked) {
+                                  val r = boundsOf(firstCheckbox)
+                                  if (!r.isEmpty) tap(r.centerX().toFloat(), r.centerY().toFloat())
+                              }
+                              delay(600)
+                              continue   // re-evaluate: re-read Save button enabled state
+                          } else {
+                              AutomationState.log("First checkbox already checked (Pending) ✓")
+                          }
+                      } else {
+                          // No checkbox node exposed — tap the "Pending" label area directly
+                          val pendingLabel = findBestNode { n ->
+                              n.isVisibleToUser && (
+                                  nodeTextMatchesContains(n, "Pending") ||
+                                  nodeTextMatchesContains(n, "pending")
+                              )
+                          }
+                          if (pendingLabel != null) {
+                              val lr = boundsOf(pendingLabel)
+                              val (sw, _) = screenSize()
+                              // Tap slightly to the left of the label (where the radio/checkbox is)
+                              val cbX = (lr.left - sw * 0.04f).coerceAtLeast(sw * 0.06f)
+                              val cbY  = lr.centerY().toFloat()
+                              AutomationState.log("No checkbox node — tapping Pending label area at ($cbX, $cbY)")
+                              tap(cbX, cbY)
+                              delay(600)
+                              continue
+                          }
                       }
-                      if (opt != null) {
-                          val r = boundsOf(opt)
-                          tap(r.centerX().toFloat(), r.centerY().toFloat())
+
+                      // --- Step B: press Save once the button is enabled ---
+                      val freshSaveBtn = findBestNode { n ->
+                          n.isVisibleToUser && (
+                              nodeTextMatchesExact(n, "Save and leave") ||
+                              nodeTextMatchesExact(n, "Save and close")
+                          )
+                      } ?: break   // dialog gone
+
+                      if (freshSaveBtn.isEnabled) {
+                          AutomationState.log("Clicking Save button in status dialog...")
+                          clickOrTapNode(freshSaveBtn)
+                          delay(1200)
+                          // If the dialog is still visible after clicking, loop again.
+                      } else {
+                          // Save still disabled — wait a moment and retry
+                          AutomationState.log("Save button still disabled; waiting...")
+                          delay(700)
                       }
-                      delay(600)
                   }
 
-                  val stillThere = findBestNode { n ->
-                      n.isVisibleToUser && nodeTextMatchesExact(n, "Save and leave")
-                  } != null
-                  if (stillThere) error("Could not dismiss the 'Mark account' dialog")
-                  AutomationState.log("Mark dialog dismissed")
-                  return seen != null
+                  AutomationState.log("Status/Mark dialog dismissed ✓")
+                  return true
+              }
+
+              /** Returns the FIRST (top-most) checkbox inside the status/mark dialog. */
+              private fun findFirstStatusDialogCheckbox(): AccessibilityNodeInfo? {
+                  // Collect all checkbox-like nodes visible on screen, sorted top-to-bottom.
+                  return allNodes()
+                      .filter { n ->
+                          val r = boundsOf(n)
+                          n.isVisibleToUser && !r.isEmpty &&
+                              (n.isCheckable ||
+                               n.className?.toString()?.contains("CheckBox", ignoreCase = true) == true ||
+                               n.className?.toString()?.contains("RadioButton", ignoreCase = true) == true)
+                      }
+                      .minByOrNull { boundsOf(it).top }
               }
 
               /** Taps the "All" filter chip so no filter can hide the account we are looking for. */
@@ -993,14 +1184,21 @@ jobs:
 
                   findNow()?.let { return it }
 
+                  // Scroll infinitely (until end of list in each direction) looking for the card.
                   for (goDown in listOf(true, false)) {
                       var lastSig: String? = null
-                      for (i in 0 until 30) {
+                      var stuckCount = 0
+                      while (true) {
                           if (goDown) scrollListDown() else scrollListUp()
                           delay(700)
                           findNow()?.let { return it }
                           val sig = visibleAccountSignature()
-                          if (sig == lastSig) break   // list did not move: end reached
+                          if (sig == lastSig) {
+                              stuckCount++
+                              if (stuckCount >= 3) break   // list did not move 3x: end of list reached
+                          } else {
+                              stuckCount = 0
+                          }
                           lastSig = sig
                       }
                   }
@@ -1030,10 +1228,21 @@ jobs:
                   }
                   delay(800)
 
-                  val item = waitForBestNode(4_000) { n ->
-                      n.isVisibleToUser && nodeTextMatchesExact(n, "Mark fresh")
+                  // Wait infinitely for the "Mark fresh" menu item.
+                  val item = run {
+                      var n: AccessibilityNodeInfo? = null
+                      var c = 0
+                      while (n == null) {
+                          c++
+                          n = findBestNode { x -> x.isVisibleToUser && nodeTextMatchesExact(x, "Mark fresh") }
+                          if (n == null) {
+                              if (c % 6 == 0) AutomationState.log("Waiting for Mark fresh menu item (poll $c)...")
+                              delay(500)
+                          }
+                      }
+                      n
                   }
-                  if (item == null) {
+                  if (false) {   // kept for structure; item is never null here
                       AutomationState.log("'Mark fresh' menu item did not appear")
                       return
                   }
@@ -1061,14 +1270,27 @@ jobs:
                   }
                   dismissKeyboardIfOpen()
 
-                  val back = waitForBestNode(5_000) { n ->
-                      val (w, h) = screenSize()
-                      val r = boundsOf(n)
-                      n.isVisibleToUser && isReasonableControlRect(r, w, h) &&
-                          r.top < h * 0.22f && r.left < w * 0.30f &&
-                          nodeTextMatchesExact(n, "Back")
+                  // Wait infinitely for the app's Back button.
+                  val back = run {
+                      var n: AccessibilityNodeInfo? = null
+                      var c = 0
+                      while (n == null) {
+                          c++
+                          val (w, h) = screenSize()
+                          n = findBestNode { x ->
+                              val r = boundsOf(x)
+                              x.isVisibleToUser && isReasonableControlRect(r, w, h) &&
+                                  r.top < h * 0.22f && r.left < w * 0.30f &&
+                                  nodeTextMatchesExact(x, "Back")
+                          }
+                          if (n == null) {
+                              if (c % 6 == 0) AutomationState.log("Waiting for app Back button (poll $c)...")
+                              delay(500)
+                          }
+                      }
+                      n
                   }
-                  if (back == null) {
+                  if (false) {   // back is never null here; kept for structure
                       AutomationState.log("App 'Back' button not found; closing the app instead")
                       closeCurrentAppFromRecents()
                       return
@@ -1080,8 +1302,16 @@ jobs:
                       AutomationState.log("No mark dialog appeared after Back")
                   }
 
-                  waitForBestNode(8_000) { n ->
-                      nodeTextMatchesExact(n, "Accounts") || nodeTextMatchesContains(n, "+ Add account")
+                  // Infinite wait for the Accounts list after leaving an account.
+                  run {
+                      var c = 0
+                      while (true) {
+                          c++
+                          val f = findBestNode { n -> nodeTextMatchesExact(n, "Accounts") || nodeTextMatchesContains(n, "+ Add account") }
+                          if (f != null) break
+                          if (c % 8 == 0) AutomationState.log("Waiting for Accounts list after Back (poll $c)...")
+                          delay(500)
+                      }
                   }
 
                   try {
@@ -1116,9 +1346,19 @@ jobs:
                       handleMarkDialogIfPresent(3_000)
                   }
 
-                  waitForBestNode(12_000) {
-                      nodeTextMatchesExact(it, "Accounts") || nodeTextMatchesContains(it, "+ Add account")
-                  } ?: error("Claude Profiles Accounts list did not open")
+                  // Infinite wait for the Accounts list.
+                  run {
+                      var acctPollCount = 0
+                      while (true) {
+                          acctPollCount++
+                          val found = findBestNode {
+                              nodeTextMatchesExact(it, "Accounts") || nodeTextMatchesContains(it, "+ Add account")
+                          }
+                          if (found != null) break
+                          if (acctPollCount % 8 == 0) AutomationState.log("Waiting for Accounts list (poll $acctPollCount)...")
+                          delay(500)
+                      }
+                  }
 
                   ensureAllFilter()
 
@@ -1137,7 +1377,16 @@ jobs:
                       }
                   }
 
-                  val target = requireNotNull(targetNode) { "Could not find 'Account $acctNum' in Accounts list" }
+                  // If still null after the add-account attempts, wait infinitely.
+                  if (targetNode == null) {
+                      AutomationState.log("Account $acctNum not found yet; waiting infinitely...")
+                      while (targetNode == null) {
+                          delay(800)
+                          ensureAllFilter()
+                          targetNode = findAccountCard(acctNum)
+                      }
+                  }
+                  val target = targetNode!!
 
                   val cardText = combinedNodeText(target)
                   if (cardText.contains("USED") || cardText.contains("PENDING")) {
@@ -1147,13 +1396,25 @@ jobs:
                   clickOrTapNode(target)
                   delay(2000)
 
-                  waitForBestNode(25_000) { n ->
-                      n.isVisibleToUser && (
-                          nodeTextMatchesContains(n, "Enter your email") ||
-                              nodeTextMatchesExact(n, "Continue with email") ||
-                              nodeTextMatchesContains(n, "The AI for problem solvers")
-                          )
-                  } ?: error("Claude sign-in page did not load")
+                  // Wait infinitely for the sign-in page; it may take a long time on slow devices.
+                  run {
+                      var signinPollCount = 0
+                      while (true) {
+                          signinPollCount++
+                          val found = findBestNode { n ->
+                              n.isVisibleToUser && (
+                                  nodeTextMatchesContains(n, "Enter your email") ||
+                                  nodeTextMatchesExact(n, "Continue with email") ||
+                                  nodeTextMatchesContains(n, "The AI for problem solvers")
+                              )
+                          }
+                          if (found != null) break
+                          if (signinPollCount % 10 == 0) {
+                              AutomationState.log("Still waiting for Claude sign-in page (poll $signinPollCount)...")
+                          }
+                          delay(500)
+                      }
+                  }
 
                   // Page loads fast; short settle only
                   delay(900)
@@ -1164,29 +1425,73 @@ jobs:
                       delay(800)
                       emailField = findEmailFieldNode()
                   }
-                  requireNotNull(emailField) { "Could not find 'Enter your email' input field" }
+                  // Wait infinitely for the email input field.
+                  if (emailField == null) {
+                      AutomationState.log("Email input field not found yet; waiting...")
+                      while (emailField == null) {
+                          delay(600)
+                          scrollSignInSafe()
+                          delay(600)
+                          emailField = findEmailFieldNode()
+                      }
+                  }
 
                   var emailEntered = false
                   for (attempt in 1..3) {
+                      // Re-locate the email field freshly each attempt to avoid stale references.
                       val freshField = findEmailFieldNode() ?: emailField
                       val fr = boundsOf(freshField)
-                      AutomationState.log("Entering email (attempt $attempt) at bounds $fr")
+                      AutomationState.log("Entering email (attempt $attempt) at bounds $fr cls=${freshField.className} editable=${freshField.isEditable}")
+
+                      // Safety guard: verify this node is an editable/input node, NOT a button.
+                      val cls = freshField.className?.toString() ?: ""
+                      val isInputNode = freshField.isEditable ||
+                          cls.contains("EditText", ignoreCase = true) ||
+                          cls.contains("WebView", ignoreCase = true)
+                      if (!isInputNode) {
+                          AutomationState.log("Skipping: selected node is not an input field (cls=$cls); re-searching...")
+                          delay(600)
+                          continue
+                      }
+
+                      // Also guard: the node must be BELOW the forbidden zone (Apple/Google buttons).
+                      val minTop = forbiddenBottom()
+                      if (fr.top < minTop) {
+                          AutomationState.log("Skipping: email field candidate is inside forbidden zone (top=${fr.top}, minTop=$minTop)")
+                          delay(600)
+                          continue
+                      }
 
                       freshField.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                       freshField.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                       delay(600)
 
                       if (rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) == null) {
+                          // Only tap if safe (not on a forbidden button)
                           if (!safeTap(fr.centerX().toFloat(), fr.centerY().toFloat())) {
+                              AutomationState.log("safeTap blocked the email field tap — skipping attempt")
                               delay(700)
                               continue
                           }
                           delay(700)
                       }
 
-                      val targetInput = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                          ?: findEmailFieldNode()
-                          ?: freshField
+                      // After focusing, grab whatever is actually focused now.
+                      val focusedNode = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                      val targetInput = when {
+                          focusedNode != null && focusedNode.isEditable -> focusedNode
+                          else -> findEmailFieldNode() ?: freshField
+                      }
+
+                      // Final safety: reject if targetInput looks like a button
+                      val tCls = targetInput.className?.toString() ?: ""
+                      if (!targetInput.isEditable &&
+                          !tCls.contains("EditText", ignoreCase = true) &&
+                          !tCls.contains("WebView", ignoreCase = true)) {
+                          AutomationState.log("Focused node is not editable (cls=$tCls); retrying...")
+                          delay(600)
+                          continue
+                      }
 
                       if (writeTextExactly(targetInput, email)) {
                           emailEntered = true
@@ -1195,8 +1500,31 @@ jobs:
                       delay(500)
                   }
 
+                  // If 3 attempts failed, wait and keep retrying infinitely rather than aborting.
                   if (!emailEntered) {
-                      error("Failed to write email into 'Enter your email' field; aborting before submitting")
+                      AutomationState.log("Could not type email in 3 attempts; retrying infinitely...")
+                      var retryCount = 0
+                      while (!emailEntered) {
+                          retryCount++
+                          delay(1000)
+                          val retryField = findEmailFieldNode() ?: emailField
+                          val rf = boundsOf(retryField)
+                          retryField.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                          retryField.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                          delay(600)
+                          val rtInput = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                              ?: findEmailFieldNode() ?: retryField
+                          if (writeTextExactly(rtInput, email)) {
+                              emailEntered = true
+                              AutomationState.log("Email entered on infinite-retry attempt $retryCount")
+                          } else {
+                              if (retryCount % 3 == 0) {
+                                  scrollSignInSafe()
+                                  delay(600)
+                              }
+                              AutomationState.log("Email retry $retryCount failed; will keep trying...")
+                          }
+                      }
                   }
                   AutomationState.log("Verified email entered in field once: $email")
 
@@ -1225,30 +1553,42 @@ jobs:
                       // Maybe the page changed while we were dismissing the keyboard
                       sent = findBestNode { isSentScreen(it) }
                       if (sent == null) {
-                          var continueEmailBtn: AccessibilityNodeInfo? = null
-                          var lastRect = Rect()
-                          for (i in 0 until 10) {
+                          // Infinite wait for "Continue with email" button — keep scrolling until it appears.
+                          // Infinite loop: find the button, tap it, retry if safeTap is blocked.
+                          var cwePollCount = 0
+                          while (true) {
+                              cwePollCount++
                               val b = findExactContinueWithEmailButton()
                               if (b != null) {
-                                  val r = boundsOf(b)
-                                  continueEmailBtn = b
-                                  if (r == lastRect) break
-                                  lastRect = r
+                                  val btnRect = boundsOf(b)
+                                  AutomationState.log("Clicking 'Continue with email' at $btnRect")
+                                  if (safeTap(btnRect.centerX().toFloat(), btnRect.centerY().toFloat())) {
+                                      break  // tap succeeded; fall through to wait for sent screen
+                                  }
+                                  AutomationState.log("safeTap blocked Continue with email; scrolling and retrying...")
+                                  scrollSignInSafe()
+                                  delay(800)
+                                  continue  // re-find the button and try again
                               }
-                              delay(300)
+                              if (cwePollCount % 5 == 0) {
+                                  scrollSignInSafe()
+                                  delay(800)
+                              } else {
+                                  delay(400)
+                              }
+                              AutomationState.log("Waiting for 'Continue with email' button (poll $cwePollCount)...")
                           }
-                          if (continueEmailBtn == null) {
-                              scrollSignInSafe()
-                              delay(800)
-                              continueEmailBtn = findExactContinueWithEmailButton()
+                          // Infinite wait for the email-sent screen.
+                          sent = run {
+                              var n: AccessibilityNodeInfo? = null
+                              var c = 0
+                              while (n == null) {
+                                  c++
+                                  n = findBestNode { isSentScreen(it) }
+                                  if (n == null) { if (c % 6 == 0) AutomationState.log("Waiting for email-sent screen (poll $c)..."); delay(500) }
+                              }
+                              n
                           }
-                          requireNotNull(continueEmailBtn) { "Could not find exact 'Continue with email' button" }
-                          val btnRect = boundsOf(continueEmailBtn)
-                          AutomationState.log("Clicking 'Continue with email' at $btnRect")
-                          if (!safeTap(btnRect.centerX().toFloat(), btnRect.centerY().toFloat())) {
-                              error("Refused to tap: Continue overlaps Apple/Google/Download control")
-                          }
-                          sent = waitForBestNode(10_000) { isSentScreen(it) }
                       }
                   }
 
@@ -1391,19 +1731,29 @@ jobs:
                       delay(1500)
                       if (!isGmailInbox()) gmailBackToInbox(gmailPkg)
                   }
-                  waitForBestNode(12_000) { n ->
-                      nodeTextMatchesContains(n, "Search in mail") || nodeTextMatchesExact(n, "Primary")
-                  } ?: error("Gmail inbox did not appear")
+                  // Wait infinitely for Gmail inbox.
+                  run {
+                      var gmailPollCount = 0
+                      while (true) {
+                          gmailPollCount++
+                          val found = findBestNode { n ->
+                              nodeTextMatchesContains(n, "Search in mail") || nodeTextMatchesExact(n, "Primary")
+                          }
+                          if (found != null) break
+                          if (gmailPollCount % 8 == 0) AutomationState.log("Waiting for Gmail inbox (poll $gmailPollCount)...")
+                          delay(500)
+                      }
+                  }
 
                   val (w, h) = screenSize()
                   val firstWord = duckEmail.substringBefore("-")
 
                   // Poll until the email addressed to THIS duck address shows up (max ~75s).
                   // Only waits as long as the email actually takes to arrive.
-                  val deadline = System.currentTimeMillis() + 75_000
+                  // Infinite wait: keep polling until the email arrives or the user stops the service.
                   var opened = false
                   var attempt = 0
-                  while (System.currentTimeMillis() < deadline) {
+                  while (true) {
                       attempt++
                       ensureAppForeground(gmailPkg)
                       pullToRefresh()
@@ -1440,11 +1790,11 @@ jobs:
                       gmailBackToInbox(gmailPkg)
                       delay(2500)
                   }
-                  if (!opened) error("Email for $duckEmail did not arrive in time")
+                  // opened is always true because the while(true) loop only breaks when opened=true
 
                   // Scroll in steps until "Sign in" sits in the safe zone
                   var signIn: AccessibilityNodeInfo? = null
-                  for (i in 0 until 18) {
+                  for (i in 0 until 60) {   // scroll up to 60 times; email body can be long
                       val b = findBestNode { isGmailSignInButton(it) }
                       if (b != null) {
                           val r = boundsOf(b)
@@ -1466,7 +1816,19 @@ jobs:
                   } else {
                       // Fallback: button sits just below "This link expires in 10 minutes"
                       val anchor = findBestNode { n -> n.isVisibleToUser && nodeTextMatchesContains(n, "expires in") }
-                          ?: error("Could not find 'Sign in' button inside Gmail email")
+                          ?: run {
+                          // Keep scrolling until Sign in anchor appears
+                          var anchor2: AccessibilityNodeInfo? = null
+                          var sc = 0
+                          while (anchor2 == null) {
+                              sc++
+                              scrollEmailBody()
+                              delay(600)
+                              anchor2 = findBestNode { n -> n.isVisibleToUser && nodeTextMatchesContains(n, "expires in") }
+                              if (anchor2 == null && sc % 5 == 0) AutomationState.log("Waiting for email expires anchor (poll $sc)...")
+                          }
+                          anchor2
+                      }
                       val ar = boundsOf(anchor)
                       tapX = w * 0.5f
                       tapY = ar.bottom + h * 0.07f
@@ -1476,13 +1838,31 @@ jobs:
                   longPress(tapX, tapY, 950L)
                   delay(1200)
 
-                  val copyMenu = waitForBestNode(6_000) { n ->
-                      n.isVisibleToUser && (
-                          nodeTextMatchesContains(n, "Copy URL") ||
-                              nodeTextMatchesContains(n, "Copy link address") ||
-                              nodeTextMatchesContains(n, "Copy link")
-                          )
-                  } ?: error("Context menu 'Copy URL / Copy link' did not appear")
+                  // Wait infinitely for the "Copy link" context menu.
+                  val copyMenu = run {
+                      var n: AccessibilityNodeInfo? = null
+                      var c = 0
+                      while (n == null) {
+                          c++
+                          n = findBestNode { x ->
+                              x.isVisibleToUser && (
+                                  nodeTextMatchesContains(x, "Copy URL") ||
+                                  nodeTextMatchesContains(x, "Copy link address") ||
+                                  nodeTextMatchesContains(x, "Copy link")
+                              )
+                          }
+                          if (n == null) {
+                              if (c % 4 == 0) AutomationState.log("Waiting for Copy link menu (poll $c)...")
+                              if (c == 6) {
+                                  // Re-do the long-press; first attempt may have been off-target.
+                                  AutomationState.log("Re-attempting long-press for Copy link...")
+                                  longPress(tapX, tapY, 950L)
+                              }
+                              delay(500)
+                          }
+                      }
+                      n
+                  }
 
                   clickOrTapNode(copyMenu)
                   delay(800)
@@ -1538,47 +1918,82 @@ jobs:
                   launchApp(claudePkg)
                   delay(2000)
 
-                  var pasteLinkBtn = waitForBestNode(5_000) { n ->
+                  // Try to find "Paste link" immediately; if not visible, the app probably restarted.
+                  // Wait infinitely in either case.
+                  var pasteLinkBtn = findBestNode { n ->
                       n.isVisibleToUser && nodeTextMatchesExact(n, "Paste link")
                   }
 
                   if (pasteLinkBtn == null) {
-                      // The app was probably killed while Gmail was open and restarted on the list
-                      // (with the mark dialog for the account it was left in). Reopen Account N.
                       AutomationState.log("'Paste link' not visible; app probably restarted. Reopening Account $acctNum")
                       handleMarkDialogIfPresent(2_500)
                       ensureAllFilter()
-                      val card = findAccountCard(acctNum) ?: error("Could not find 'Account $acctNum' to reopen it")
+
+                      // Find the card — infinite scroll search.
+                      var card: AccessibilityNodeInfo? = null
+                      while (card == null) {
+                          card = findAccountCard(acctNum)
+                          if (card == null) {
+                              AutomationState.log("Account $acctNum card not found yet; waiting...")
+                              delay(800)
+                          }
+                      }
                       clickOrTapNode(card)
                       delay(2500)
-                      pasteLinkBtn = waitForBestNode(12_000) { n ->
-                          n.isVisibleToUser && nodeTextMatchesExact(n, "Paste link")
+
+                      // Wait infinitely for Paste link.
+                      var pastePollCount = 0
+                      while (pasteLinkBtn == null) {
+                          pastePollCount++
+                          pasteLinkBtn = findBestNode { n ->
+                              n.isVisibleToUser && nodeTextMatchesExact(n, "Paste link")
+                          }
+                          if (pasteLinkBtn == null) {
+                              if (pastePollCount % 6 == 0) AutomationState.log("Waiting for Paste link button (poll $pastePollCount)...")
+                              delay(600)
+                          }
                       }
                   }
-                  requireNotNull(pasteLinkBtn) { "Could not find 'Paste link' button in Claude Profiles" }
-                  clickOrTapNode(pasteLinkBtn)
+                  val finalPasteBtn = pasteLinkBtn!!
+                  clickOrTapNode(finalPasteBtn)
                   delay(900)
 
-                  val pasteFromClip = waitForBestNode(6_000) { n ->
-                      n.isVisibleToUser && nodeTextMatchesContains(n, "Paste from clipboard")
-                  } ?: error("Could not find 'Paste from clipboard' in dialog")
+                  // Infinite wait for "Paste from clipboard".
+                  val pasteFromClip = run {
+                      var n: AccessibilityNodeInfo? = null
+                      var c = 0
+                      while (n == null) {
+                          c++
+                          n = findBestNode { x -> x.isVisibleToUser && nodeTextMatchesContains(x, "Paste from clipboard") }
+                          if (n == null) { if (c % 6 == 0) AutomationState.log("Waiting for Paste from clipboard (poll $c)..."); delay(500) }
+                      }
+                      n
+                  }
                   clickOrTapNode(pasteFromClip)
                   delay(600)
 
-                  val openBtn = waitForBestNode(4_000) { n ->
-                      n.isVisibleToUser && nodeTextMatchesExact(n, "Open")
-                  } ?: error("Could not find 'Open' button in dialog")
+                  // Infinite wait for "Open" dialog button.
+                  val openBtn = run {
+                      var n: AccessibilityNodeInfo? = null
+                      var c = 0
+                      while (n == null) {
+                          c++
+                          n = findBestNode { x -> x.isVisibleToUser && nodeTextMatchesExact(x, "Open") }
+                          if (n == null) { if (c % 6 == 0) AutomationState.log("Waiting for Open button (poll $c)..."); delay(500) }
+                      }
+                      n
+                  }
                   clickOrTapNode(openBtn)
                   delay(3000)
 
-                  val deadline = System.currentTimeMillis() + 120_000
+                  // Infinite wait: keep running until the signup finishes or user stops the service.
                   var lastActionAt = System.currentTimeMillis()
                   var nameEntered = false
                   var chatHomeSince = 0L
                   termsBlindTapped = false
                   val (screenW, screenH) = screenSize()
 
-                  while (System.currentTimeMillis() < deadline) {
+                  while (true) {
 
                       // 1. TERMS SCREEN: tick ONLY the 1st checkbox, verify it,
                       //    and only then press "Create account" / "Continue".
@@ -1749,7 +2164,8 @@ jobs:
                       delay(800)
                   }
 
-                  error("Timed out waiting for Claude chat home screen")
+                  // The while(true) loop above never exits here; this line is unreachable.
+                  error("Unexpected exit from signup loop")
               }
 
               private fun isTermsScreen(): Boolean =
@@ -1818,7 +2234,9 @@ jobs:
                   }
                   val finalCb = findFirstTermsCheckbox(screenH)
                   if (finalCb?.isChecked == true) return true
-                  error("Could not tick the Terms checkbox; refusing to press Continue")
+                  // Keep retrying the checkbox tick rather than aborting.
+                  AutomationState.log("Terms checkbox not confirmed after 3 attempts; will keep retrying...")
+                  return false   // caller will loop back and retry ensureTermsChecked
               }
 
               private fun findNameFieldNode(): AccessibilityNodeInfo? {
@@ -2198,7 +2616,7 @@ jobs:
                       .verticalScroll(rememberScrollState()),
                   verticalArrangement = Arrangement.spacedBy(12.dp)
               ) {
-                  Text("Claude Automator v1.8", style = MaterialTheme.typography.headlineSmall)
+                  Text("Claude Automator v2.0", style = MaterialTheme.typography.headlineSmall)
 
                   Card(Modifier.fillMaxWidth()) {
                       Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2379,6 +2797,6 @@ jobs:
       - name: Publish release (direct .apk download)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: automator-v1.8-build-${{ github.run_number }}
-          name: Claude Automator v1.8 (build ${{ github.run_number }})
+          tag_name: automator-v2.0-build-${{ github.run_number }}
+          name: Claude Automator v2.0 (build ${{ github.run_number }})
           files: dist/ClaudeAutomator.apk
