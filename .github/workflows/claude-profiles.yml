@@ -1832,8 +1832,7 @@ jobs:
                               val t1 = System.currentTimeMillis()
                               latest.take(8).forEach { f ->
                                   Text(
-                                      f.file.name + "
-              " + (f.file.parentFile?.name ?: "") + " | " + formatSpan(t1 - f.time) + " ago",
+                                      f.file.name + "\n" + (f.file.parentFile?.name ?: "") + " | " + formatSpan(t1 - f.time) + " ago",
                                       Modifier.fillMaxWidth().clickable { showList = false; stage(f) }.padding(vertical = 8.dp),
                                       style = MaterialTheme.typography.bodyMedium
                                   )
