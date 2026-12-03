@@ -1,6 +1,9 @@
 name: Build Claude Profiles APK
 
 # Run it from the "Actions" tab -> "Build Claude Profiles APK" -> "Run workflow".
+# v4.4: Account info cards with a three-dot menu, mandatory "pending file / downloaded file" mark when leaving an account,
+#       5-hour auto reset of the mark, filters (All / Fresh / Pending / Used), list scroll position kept,
+#       pending accounts reopen the last visited chat link.
 # v4.3: Bubble Dragger (floating LATEST / PINNED file bubbles that drop a real file onto the page),
 #       Files screen, Rules screen, storage permission screen, built-in WebExtension bridge.
 # v4.2: downloads are saved to the Downloads folder.
@@ -87,8 +90,8 @@ jobs:
                   applicationId = "com.personal.claudeprofiles"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 16
-                  versionName = "4.3"
+                  versionCode = 17
+                  versionName = "4.4"
                   ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
               }
 
@@ -286,8 +289,8 @@ jobs:
           {
             "manifest_version": 2,
             "name": "Bubble Dragger",
-            "version": "1.0",
-            "description": "Receives files from the app and drops them onto the page.",
+            "version": "1.1",
+            "description": "Receives files from the app and drops them onto the page. Reports the current page address.",
             "browser_specific_settings": {
               "gecko": { "id": "bubble@dragger" }
             },
@@ -315,6 +318,19 @@ jobs:
             function report(o) {
               try { port.postMessage(o); } catch (e) {}
             }
+
+            // Tell the app which address this page is on (chat pages change address without a reload).
+            var lastHref = "";
+            function sendLoc() {
+              try {
+                if (location.href !== lastHref) {
+                  lastHref = location.href;
+                  report({ t: "loc", url: lastHref });
+                }
+              } catch (e) {}
+            }
+            sendLoc();
+            setInterval(sendLoc, 1000);
 
             function fire(el, type, dt, x, y) {
               try {
@@ -445,7 +461,7 @@ jobs:
               var autoPick by mutableStateOf(sp.getBoolean("autoPick", false))
                   private set
 
-              fun setWatchDir(v: String) {
+              fun applyWatchDir(v: String) {
                   watchDir = v
                   sp.edit().putString("watchDir", v).commit()
               }
@@ -455,17 +471,17 @@ jobs:
                   sp.edit().putString("pinned", v).commit()
               }
 
-              fun setShowPinned(v: Boolean) {
+              fun applyShowPinned(v: Boolean) {
                   showPinned = v
                   sp.edit().putBoolean("showPinned", v).commit()
               }
 
-              fun setDesktop(v: Boolean) {
+              fun applyDesktop(v: Boolean) {
                   desktop = v
                   sp.edit().putBoolean("desktop", v).commit()
               }
 
-              fun setAutoPick(v: Boolean) {
+              fun applyAutoPick(v: Boolean) {
                   autoPick = v
                   sp.edit().putBoolean("autoPick", v).commit()
               }
@@ -799,7 +815,7 @@ jobs:
                       Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                       verticalAlignment = Alignment.CenterVertically
                   ) {
-                      TextButton(onClick = { rules.setWatchDir(cwd.path) }) { Text("Watch this folder") }
+                      TextButton(onClick = { rules.applyWatchDir(cwd.path) }) { Text("Watch this folder") }
                       Text(
                           if (rules.watchDir == cwd.path) "(watched)" else "",
                           style = MaterialTheme.typography.bodySmall
@@ -930,7 +946,7 @@ jobs:
                           TextButton(onClick = {
                               val f = File(dirText.trim())
                               if (f.isDirectory) {
-                                  rules.setWatchDir(f.path)
+                                  rules.applyWatchDir(f.path)
                                   dirText = f.path
                               } else {
                                   dirErr = true
@@ -939,7 +955,7 @@ jobs:
                           TextButton(onClick = {
                               dirText = DEFAULT_DIR
                               dirErr = false
-                              rules.setWatchDir(DEFAULT_DIR)
+                              rules.applyWatchDir(DEFAULT_DIR)
                           }) { Text("Reset to Download") }
                       }
 
@@ -954,12 +970,12 @@ jobs:
                           enabled = rules.pinnedPath.isNotEmpty()
                       ) { Text("Unpin") }
 
-                      SwitchRow("Show the pinned bubble", rules.showPinned) { rules.setShowPinned(it) }
-                      SwitchRow("Desktop mode (reloads the page)", rules.desktop) { rules.setDesktop(it) }
+                      SwitchRow("Show the pinned bubble", rules.showPinned) { rules.applyShowPinned(it) }
+                      SwitchRow("Desktop mode (reloads the page)", rules.desktop) { rules.applyDesktop(it) }
                       SwitchRow(
                           "Fallback: answer the file chooser with the pinned (or latest) file",
                           rules.autoPick
-                      ) { rules.setAutoPick(it) }
+                      ) { rules.applyAutoPick(it) }
                       Spacer(Modifier.height(24.dp))
                   }
               }
@@ -1038,7 +1054,9 @@ jobs:
           import androidx.activity.compose.setContent
           import androidx.activity.enableEdgeToEdge
           import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.background
           import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.horizontalScroll
           import androidx.compose.foundation.interaction.MutableInteractionSource
           import androidx.compose.foundation.isSystemInDarkTheme
           import androidx.compose.foundation.layout.Arrangement
@@ -1053,12 +1071,21 @@ jobs:
           import androidx.compose.foundation.layout.imePadding
           import androidx.compose.foundation.layout.padding
           import androidx.compose.foundation.layout.systemBarsPadding
+          import androidx.compose.foundation.layout.width
           import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.LazyListState
           import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.lazy.rememberLazyListState
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.material3.AlertDialog
           import androidx.compose.material3.Card
+          import androidx.compose.material3.Checkbox
+          import androidx.compose.material3.DropdownMenu
+          import androidx.compose.material3.DropdownMenuItem
           import androidx.compose.material3.ExperimentalMaterial3Api
           import androidx.compose.material3.ExtendedFloatingActionButton
+          import androidx.compose.material3.FilterChip
           import androidx.compose.material3.LinearProgressIndicator
           import androidx.compose.material3.MaterialTheme
           import androidx.compose.material3.OutlinedTextField
@@ -1075,18 +1102,25 @@ jobs:
           import androidx.compose.runtime.MutableState
           import androidx.compose.runtime.getValue
           import androidx.compose.runtime.mutableIntStateOf
+          import androidx.compose.runtime.mutableLongStateOf
           import androidx.compose.runtime.mutableStateOf
           import androidx.compose.runtime.remember
+          import androidx.compose.runtime.rememberUpdatedState
+          import androidx.compose.runtime.saveable.rememberSaveable
           import androidx.compose.runtime.setValue
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
           import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.layout.onSizeChanged
           import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
           import androidx.compose.ui.text.style.TextAlign
           import androidx.compose.ui.text.style.TextOverflow
           import androidx.compose.ui.unit.IntSize
           import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
           import androidx.compose.ui.viewinterop.AndroidView
           import kotlinx.coroutines.Dispatchers
           import kotlinx.coroutines.delay
@@ -1109,9 +1143,37 @@ jobs:
           // Compose overlays over a SurfaceView can end up hidden on some devices; a TextureView always composites correctly.
           private const val USE_TEXTURE_VIEW = true
 
+          // Account marks. A mark other than FRESH expires RESET_MS after the account was last opened / marked.
+          const val ST_FRESH = 0
+          const val ST_PENDING = 1
+          const val ST_USED = 2
+          const val RESET_MS = 5L * 60 * 60 * 1000
+
           // "acct" + hex id: letters and digits only, used by Gecko as the isolated storage id.
-          data class Account(val id: String, val name: String) {
+          data class Account(
+              val id: String,
+              val name: String,
+              val status: Int = ST_FRESH,
+              val openedAt: Long = 0L,
+              val activeAt: Long = 0L,
+              val lastUrl: String = ""
+          ) {
               val ctxId: String get() = "acct$id"
+
+              // The mark that counts right now (a mark older than 5 hours counts as fresh).
+              fun eff(now: Long): Int = if (status != ST_FRESH && now - activeAt > RESET_MS) ST_FRESH else status
+
+              fun leftMs(now: Long): Long = (activeAt + RESET_MS - now).coerceAtLeast(0L)
+          }
+
+          fun formatSpan(ms: Long): String {
+              val m = ms / 60000
+              return when {
+                  m < 1 -> "under 1 min"
+                  m < 60 -> "$m min"
+                  m < 1440 -> "${m / 60}h ${m % 60}m"
+                  else -> "${m / 1440}d ${(m % 1440) / 60}h"
+              }
           }
 
           class Store(ctx: Context) {
@@ -1121,7 +1183,14 @@ jobs:
                   val arr = JSONArray(sp.getString("list", "[]"))
                   (0 until arr.length()).map {
                       val o = arr.getJSONObject(it)
-                      Account(o.getString("id"), o.getString("name"))
+                      Account(
+                          id = o.getString("id"),
+                          name = o.getString("name"),
+                          status = o.optInt("st", ST_FRESH),
+                          openedAt = o.optLong("opened", 0L),
+                          activeAt = o.optLong("active", 0L),
+                          lastUrl = o.optString("url", "")
+                      )
                   }
               } catch (e: Exception) {
                   emptyList()
@@ -1129,7 +1198,17 @@ jobs:
 
               fun save(list: List<Account>) {
                   val arr = JSONArray()
-                  list.forEach { arr.put(JSONObject().put("id", it.id).put("name", it.name)) }
+                  list.forEach {
+                      arr.put(
+                          JSONObject()
+                              .put("id", it.id)
+                              .put("name", it.name)
+                              .put("st", it.status)
+                              .put("opened", it.openedAt)
+                              .put("active", it.activeAt)
+                              .put("url", it.lastUrl)
+                      )
+                  }
                   sp.edit().putString("list", arr.toString()).commit()
               }
 
@@ -1137,6 +1216,14 @@ jobs:
                   val n = sp.getInt("counter", 0) + 1
                   sp.edit().putInt("counter", n).commit()
                   return n
+              }
+
+              // The account that was opened and not yet marked (survives the app being closed).
+              fun unmarked(): String? = sp.getString("unmarked", null)
+
+              fun setUnmarked(id: String?) {
+                  if (id == null) sp.edit().remove("unmarked").commit()
+                  else sp.edit().putString("unmarked", id).commit()
               }
           }
 
@@ -1379,47 +1466,276 @@ jobs:
               val ctx = LocalContext.current
               var accounts by remember { mutableStateOf(store.load()) }
               var openId by remember { mutableStateOf<String?>(null) }
+              var closing by remember { mutableStateOf(false) }
+              var unmarkedId by remember { mutableStateOf(store.unmarked()) }
               var screen by remember { mutableStateOf(if (hasStorageAccess(ctx)) "list" else "perm") }
               var permNext by remember { mutableStateOf("list") }
-              val open = accounts.firstOrNull { it.id == openId }
+              var filter by rememberSaveable { mutableIntStateOf(0) }
+              // Hoisted here so the scroll position survives opening an account and coming back.
+              val listState = rememberLazyListState()
+              var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-              if (open != null) {
-                  AccountScreen(open, rules, onClose = { openId = null })
-              } else {
-                  when (screen) {
-                      "perm" -> PermissionScreen(
-                          onDone = { screen = permNext },
-                          onSkip = { screen = "list" }
-                      )
-                      "files" -> FilesScreen(rules, onClose = { screen = "list" })
-                      "rules" -> RulesScreen(rules, onClose = { screen = "list" })
-                      else -> ListScreen(
-                          accounts = accounts,
-                          onOpen = { openId = it.id },
-                          onAdd = {
-                              val n = store.nextNumber()
-                              accounts = accounts + Account(newId(), "Account $n")
-                              store.save(accounts)
-                          },
-                          onRename = { acc, name ->
-                              accounts = accounts.map { if (it.id == acc.id) it.copy(name = name) else it }
-                              store.save(accounts)
-                          },
-                          onDelete = { acc ->
-                              accounts = accounts.filterNot { it.id == acc.id }
-                              store.save(accounts)
-                              wipeContext(ctx, acc.ctxId)
-                          },
-                          onFiles = {
-                              if (hasStorageAccess(ctx)) {
-                                  screen = "files"
-                              } else {
-                                  permNext = "files"
-                                  screen = "perm"
+              LaunchedEffect(Tick.n) {
+                  while (true) {
+                      now = System.currentTimeMillis()
+                      delay(30000)
+                  }
+              }
+
+              fun updateAcc(id: String, f: (Account) -> Account) {
+                  accounts = accounts.map { if (it.id == id) f(it) else it }
+                  store.save(accounts)
+              }
+
+              fun finishAccount(id: String, pending: Boolean) {
+                  val t = System.currentTimeMillis()
+                  updateAcc(id) { it.copy(status = if (pending) ST_PENDING else ST_USED, activeAt = t) }
+                  store.setUnmarked(null)
+                  unmarkedId = null
+                  closing = false
+                  openId = null
+                  now = t
+              }
+
+              val open = accounts.firstOrNull { it.id == openId }
+              // An account that was left (or the app closed) without a mark: ask on the list screen.
+              val leftUnmarked = if (open == null) accounts.firstOrNull { it.id == unmarkedId } else null
+
+              Box(Modifier.fillMaxSize()) {
+                  if (open != null) {
+                      AccountScreen(
+                          account = open,
+                          rules = rules,
+                          onRequestClose = { closing = true },
+                          onChatUrl = { url ->
+                              val cur = accounts.firstOrNull { it.id == open.id }
+                              if (cur != null && cur.lastUrl != url) {
+                                  updateAcc(open.id) { it.copy(lastUrl = url) }
                               }
-                          },
-                          onRules = { screen = "rules" }
+                          }
                       )
+                  } else {
+                      when (screen) {
+                          "perm" -> PermissionScreen(
+                              onDone = { screen = permNext },
+                              onSkip = { screen = "list" }
+                          )
+                          "files" -> FilesScreen(rules, onClose = { screen = "list" })
+                          "rules" -> RulesScreen(rules, onClose = { screen = "list" })
+                          else -> ListScreen(
+                              accounts = accounts,
+                              now = now,
+                              filter = filter,
+                              onFilter = { filter = it },
+                              listState = listState,
+                              onOpen = { a ->
+                                  val t = System.currentTimeMillis()
+                                  val st = a.eff(t)
+                                  updateAcc(a.id) {
+                                      it.copy(
+                                          status = st,
+                                          lastUrl = if (st == ST_FRESH) "" else it.lastUrl,
+                                          openedAt = t,
+                                          activeAt = t
+                                      )
+                                  }
+                                  store.setUnmarked(a.id)
+                                  unmarkedId = a.id
+                                  closing = false
+                                  openId = a.id
+                              },
+                              onAdd = {
+                                  val n = store.nextNumber()
+                                  accounts = accounts + Account(newId(), "Account $n")
+                                  store.save(accounts)
+                              },
+                              onRename = { acc, name -> updateAcc(acc.id) { it.copy(name = name) } },
+                              onDelete = { acc ->
+                                  accounts = accounts.filterNot { it.id == acc.id }
+                                  store.save(accounts)
+                                  if (unmarkedId == acc.id) {
+                                      store.setUnmarked(null)
+                                      unmarkedId = null
+                                  }
+                                  wipeContext(ctx, acc.ctxId)
+                              },
+                              onSetStatus = { acc, st ->
+                                  val t = System.currentTimeMillis()
+                                  updateAcc(acc.id) {
+                                      it.copy(
+                                          status = st,
+                                          activeAt = t,
+                                          lastUrl = if (st == ST_FRESH) "" else it.lastUrl
+                                      )
+                                  }
+                              },
+                              onFiles = {
+                                  if (hasStorageAccess(ctx)) {
+                                      screen = "files"
+                                  } else {
+                                      permNext = "files"
+                                      screen = "perm"
+                                  }
+                              },
+                              onRules = { screen = "rules" }
+                          )
+                      }
+                  }
+
+                  if (open != null && closing) {
+                      MarkDialog(
+                          accountName = open.name,
+                          canStay = true,
+                          onStay = { closing = false },
+                          onMark = { pending -> finishAccount(open.id, pending) }
+                      )
+                  } else if (leftUnmarked != null) {
+                      MarkDialog(
+                          accountName = leftUnmarked.name,
+                          canStay = false,
+                          onStay = { },
+                          onMark = { pending -> finishAccount(leftUnmarked.id, pending) }
+                      )
+                  }
+              }
+          }
+
+          @Composable
+          fun CheckRow(label: String, checked: Boolean, onPick: () -> Unit) {
+              Row(
+                  Modifier.fillMaxWidth().clickable(onClick = onPick),
+                  verticalAlignment = Alignment.CenterVertically
+              ) {
+                  Checkbox(checked = checked, onCheckedChange = { onPick() })
+                  Text(label)
+              }
+          }
+
+          // Must be answered before leaving an account. 1 = pending file / message, 2 = downloaded file (account becomes "used").
+          @Composable
+          fun MarkDialog(accountName: String, canStay: Boolean, onStay: () -> Unit, onMark: (Boolean) -> Unit) {
+              var choice by remember { mutableIntStateOf(0) }
+              AlertDialog(
+                  onDismissRequest = { },
+                  title = { Text("Mark \"$accountName\"") },
+                  text = {
+                      Column {
+                          Text("What is the state of this account before you leave it?")
+                          Spacer(Modifier.height(8.dp))
+                          CheckRow("Pending file / message (still need something)", choice == 1) { choice = 1 }
+                          CheckRow("Downloaded file (marks the account used)", choice == 2) { choice = 2 }
+                      }
+                  },
+                  confirmButton = {
+                      TextButton(onClick = { onMark(choice == 1) }, enabled = choice != 0) { Text("Save and leave") }
+                  },
+                  dismissButton = {
+                      if (canStay) TextButton(onClick = onStay) { Text("Stay") }
+                  }
+              )
+          }
+
+          @Composable
+          fun StatusPill(st: Int) {
+              val label = when (st) {
+                  ST_PENDING -> "PENDING"
+                  ST_USED -> "USED"
+                  else -> "FRESH"
+              }
+              val c = when (st) {
+                  ST_PENDING -> Color(0xFFEF6C00)
+                  ST_USED -> Color(0xFF546E7A)
+                  else -> Color(0xFF2E7D32)
+              }
+              Text(
+                  label,
+                  color = Color.White,
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                  modifier = Modifier
+                      .clip(RoundedCornerShape(50))
+                      .background(c)
+                      .padding(horizontal = 8.dp, vertical = 2.dp)
+              )
+          }
+
+          @Composable
+          fun AccountCard(
+              a: Account,
+              now: Long,
+              onOpen: () -> Unit,
+              onRename: () -> Unit,
+              onDelete: () -> Unit,
+              onSetStatus: (Int) -> Unit
+          ) {
+              val st = a.eff(now)
+              var menu by remember { mutableStateOf(false) }
+              val detail = when (st) {
+                  ST_PENDING -> if (a.lastUrl.isNotEmpty()) "Waiting for a file or message. Reopens its last chat." else "Waiting for a file or message. No chat link saved yet."
+                  ST_USED -> "File downloaded."
+                  else -> "Ready to use."
+              }
+              val opened = if (a.openedAt == 0L) "Never opened" else "Opened " + formatSpan(now - a.openedAt) + " ago"
+              val reset = if (st != ST_FRESH) "  |  Resets in " + formatSpan(a.leftMs(now)) else ""
+              Card(Modifier.fillMaxWidth().clickable(onClick = onOpen)) {
+                  Row(
+                      Modifier.padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 2.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                  ) {
+                      Column(Modifier.weight(1f)) {
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Text(
+                                  a.name,
+                                  style = MaterialTheme.typography.titleMedium,
+                                  maxLines = 1,
+                                  overflow = TextOverflow.Ellipsis,
+                                  modifier = Modifier.weight(1f, fill = false)
+                              )
+                              Spacer(Modifier.width(8.dp))
+                              StatusPill(st)
+                          }
+                          Spacer(Modifier.height(2.dp))
+                          Text(
+                              detail,
+                              style = MaterialTheme.typography.bodySmall,
+                              color = MaterialTheme.colorScheme.onSurfaceVariant,
+                              maxLines = 2,
+                              overflow = TextOverflow.Ellipsis
+                          )
+                          Text(
+                              opened + reset,
+                              style = MaterialTheme.typography.bodySmall,
+                              color = MaterialTheme.colorScheme.onSurfaceVariant,
+                              maxLines = 1,
+                              overflow = TextOverflow.Ellipsis
+                          )
+                      }
+                      Box {
+                          TextButton(
+                              onClick = { menu = true },
+                              contentPadding = PaddingValues(horizontal = 12.dp)
+                          ) { Text("\u22EE", fontSize = 22.sp) }
+                          DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                              DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; onRename() })
+                              DropdownMenuItem(
+                                  text = { Text("Mark fresh") },
+                                  enabled = st != ST_FRESH,
+                                  onClick = { menu = false; onSetStatus(ST_FRESH) }
+                              )
+                              DropdownMenuItem(
+                                  text = { Text("Mark pending download") },
+                                  enabled = st != ST_PENDING,
+                                  onClick = { menu = false; onSetStatus(ST_PENDING) }
+                              )
+                              DropdownMenuItem(
+                                  text = { Text("Mark used") },
+                                  enabled = st != ST_USED,
+                                  onClick = { menu = false; onSetStatus(ST_USED) }
+                              )
+                              DropdownMenuItem(text = { Text("Delete") }, onClick = { menu = false; onDelete() })
+                          }
+                      }
                   }
               }
           }
@@ -1428,15 +1744,27 @@ jobs:
           @Composable
           fun ListScreen(
               accounts: List<Account>,
+              now: Long,
+              filter: Int,
+              onFilter: (Int) -> Unit,
+              listState: LazyListState,
               onOpen: (Account) -> Unit,
               onAdd: () -> Unit,
               onRename: (Account, String) -> Unit,
               onDelete: (Account) -> Unit,
+              onSetStatus: (Account, Int) -> Unit,
               onFiles: () -> Unit,
               onRules: () -> Unit
           ) {
               var renaming by remember { mutableStateOf<Account?>(null) }
               var deleting by remember { mutableStateOf<Account?>(null) }
+
+              val shown = remember(accounts, filter, now) {
+                  if (filter == 0) accounts else accounts.filter { it.eff(now) == filter - 1 }
+              }
+              val nFresh = accounts.count { it.eff(now) == ST_FRESH }
+              val nPending = accounts.count { it.eff(now) == ST_PENDING }
+              val nUsed = accounts.count { it.eff(now) == ST_USED }
 
               Scaffold(
                   topBar = {
@@ -1452,36 +1780,43 @@ jobs:
                       ExtendedFloatingActionButton(onClick = onAdd) { Text("+ Add account") }
                   }
               ) { pad ->
-                  if (accounts.isEmpty()) {
-                      Box(Modifier.fillMaxSize().padding(pad), contentAlignment = Alignment.Center) {
-                          Text(
-                              "No accounts yet.\nTap \"+ Add account\", open it, and sign in with your email and code.",
-                              textAlign = TextAlign.Center,
-                              modifier = Modifier.padding(32.dp)
-                          )
-                      }
-                  } else {
-                      LazyColumn(
-                          Modifier.fillMaxSize().padding(pad),
-                          contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
-                          verticalArrangement = Arrangement.spacedBy(8.dp)
+                  Column(Modifier.fillMaxSize().padding(pad)) {
+                      Row(
+                          Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
+                          horizontalArrangement = Arrangement.spacedBy(8.dp)
                       ) {
-                          items(accounts, key = { it.id }) { a ->
-                              Card(Modifier.fillMaxWidth().clickable { onOpen(a) }) {
-                                  Row(
-                                      Modifier.padding(start = 16.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
-                                      verticalAlignment = Alignment.CenterVertically
-                                  ) {
-                                      Text(
-                                          a.name,
-                                          Modifier.weight(1f),
-                                          style = MaterialTheme.typography.titleMedium,
-                                          maxLines = 1,
-                                          overflow = TextOverflow.Ellipsis
-                                      )
-                                      TextButton(onClick = { renaming = a }) { Text("Rename") }
-                                      TextButton(onClick = { deleting = a }) { Text("Delete") }
-                                  }
+                          FilterChip(selected = filter == 0, onClick = { onFilter(0) }, label = { Text("All ${accounts.size}") })
+                          FilterChip(selected = filter == 1, onClick = { onFilter(1) }, label = { Text("Fresh $nFresh") })
+                          FilterChip(selected = filter == 2, onClick = { onFilter(2) }, label = { Text("Pending $nPending") })
+                          FilterChip(selected = filter == 3, onClick = { onFilter(3) }, label = { Text("Used $nUsed") })
+                      }
+                      if (shown.isEmpty()) {
+                          Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                              Text(
+                                  if (accounts.isEmpty())
+                                      "No accounts yet.\nTap \"+ Add account\", open it, and sign in with your email and code."
+                                  else
+                                      "No accounts in this filter.",
+                                  textAlign = TextAlign.Center,
+                                  modifier = Modifier.padding(32.dp)
+                              )
+                          }
+                      } else {
+                          LazyColumn(
+                              Modifier.fillMaxSize(),
+                              state = listState,
+                              contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+                              verticalArrangement = Arrangement.spacedBy(8.dp)
+                          ) {
+                              items(shown, key = { it.id }, contentType = { 0 }) { a ->
+                                  AccountCard(
+                                      a = a,
+                                      now = now,
+                                      onOpen = { onOpen(a) },
+                                      onRename = { renaming = a },
+                                      onDelete = { deleting = a },
+                                      onSetStatus = { st -> onSetStatus(a, st) }
+                                  )
                               }
                           }
                       }
@@ -1522,7 +1857,7 @@ jobs:
           }
 
           @Composable
-          fun AccountScreen(account: Account, rules: Rules, onClose: () -> Unit) {
+          fun AccountScreen(account: Account, rules: Rules, onRequestClose: () -> Unit, onChatUrl: (String) -> Unit) {
               val ctx = LocalContext.current
               val sessionHolder = remember(account.id) { mutableStateOf<GeckoSession?>(null) }
               var showLink by remember { mutableStateOf(false) }
@@ -1534,6 +1869,14 @@ jobs:
               var latest by remember { mutableStateOf<File?>(null) }
               var pinned by remember { mutableStateOf<File?>(null) }
               val tight = PaddingValues(horizontal = 8.dp)
+
+              // A pending account opens its last chat; anything else opens a new chat.
+              val startUrl = remember(account.id) {
+                  if (account.status == ST_PENDING && account.lastUrl.isNotEmpty() && isAllowedLink(account.lastUrl)) account.lastUrl
+                  else HOME_URL
+              }
+              val chatRe = remember { Regex("^https://(www\\.)?claude\\.(ai|com)/chat/[0-9A-Za-z-]+") }
+              val reportUrl: (String) -> Unit = { u -> chatRe.find(u)?.let { onChatUrl(it.value) } }
 
               // LATEST + PINNED refresh: about every 2 s while this screen is open, and again on resume (Tick).
               LaunchedEffect(rules.watchDir, rules.pinnedPath, Tick.n) {
@@ -1557,7 +1900,7 @@ jobs:
 
               BackHandler {
                   val s = sessionHolder.value
-                  if (canBack && s != null) s.goBack() else onClose()
+                  if (canBack && s != null) s.goBack() else onRequestClose()
               }
               BackHandler(enabled = showRules) { showRules = false }
 
@@ -1577,7 +1920,7 @@ jobs:
                           Modifier.fillMaxWidth().padding(horizontal = 2.dp),
                           verticalAlignment = Alignment.CenterVertically
                       ) {
-                          TextButton(onClick = onClose, contentPadding = tight) { Text("Back") }
+                          TextButton(onClick = onRequestClose, contentPadding = tight) { Text("Back") }
                           Text(
                               account.name,
                               Modifier.weight(1f),
@@ -1606,11 +1949,13 @@ jobs:
                           GeckoAccount(
                               account = account,
                               rules = rules,
+                              startUrl = startUrl,
                               sessionHolder = sessionHolder,
                               modifier = Modifier.fillMaxSize(),
                               setProgress = { progress = it },
                               setStatus = { status = it },
-                              setCanBack = { canBack = it }
+                              setCanBack = { canBack = it },
+                              setUrl = reportUrl
                           )
                           BubbleLayer(
                               latest = latest,
@@ -1686,18 +2031,20 @@ jobs:
           fun GeckoAccount(
               account: Account,
               rules: Rules,
+              startUrl: String,
               sessionHolder: MutableState<GeckoSession?>,
               modifier: Modifier = Modifier,
               setProgress: (Int) -> Unit,
               setStatus: (String?) -> Unit,
-              setCanBack: (Boolean) -> Unit
+              setCanBack: (Boolean) -> Unit,
+              setUrl: (String) -> Unit
           ) {
               if (Engine.extState == 0) {
                   Box(modifier.padding(16.dp)) { Text("Starting browser engine...") }
               } else {
                   GeckoAccountReady(
-                      account, rules, Engine.ext, Engine.extError,
-                      sessionHolder, modifier, setProgress, setStatus, setCanBack
+                      account, rules, startUrl, Engine.ext, Engine.extError,
+                      sessionHolder, modifier, setProgress, setStatus, setCanBack, setUrl
                   )
               }
           }
@@ -1706,16 +2053,19 @@ jobs:
           fun GeckoAccountReady(
               account: Account,
               rules: Rules,
+              startUrl: String,
               ext: WebExtension?,
               extError: String,
               sessionHolder: MutableState<GeckoSession?>,
               modifier: Modifier,
               setProgress: (Int) -> Unit,
               setStatus: (String?) -> Unit,
-              setCanBack: (Boolean) -> Unit
+              setCanBack: (Boolean) -> Unit,
+              setUrl: (String) -> Unit
           ) {
               val ctx = LocalContext.current
               val acctId = account.id
+              val setUrlNow = rememberUpdatedState(setUrl)
               val pendingPrompt = remember { arrayOfNulls<GeckoSession.PromptDelegate.FilePrompt>(1) }
               val pendingResult = remember { arrayOfNulls<GeckoResult<GeckoSession.PromptDelegate.PromptResponse>>(1) }
 
@@ -1853,8 +2203,14 @@ jobs:
                                       port.setDelegate(object : WebExtension.PortDelegate {
                                           override fun onPortMessage(message: Any, port: WebExtension.Port) {
                                               val j = message as? JSONObject
-                                              if (j != null && j.optString("t") == "result") {
-                                                  setStatus("Drop result: " + j.optString("via"))
+                                              if (j != null) {
+                                                  val t = j.optString("t")
+                                                  if (t == "result") {
+                                                      setStatus("Drop result: " + j.optString("via"))
+                                                  } else if (t == "loc") {
+                                                      // current page address, used to remember the last chat
+                                                      setUrlNow.value(j.optString("url"))
+                                                  }
                                               }
                                           }
 
@@ -1914,7 +2270,7 @@ jobs:
                       }
 
                       s.open(runtime)
-                      s.loadUri(HOME_URL)
+                      s.loadUri(startUrl)
                       Result.success(s)
                   } catch (e: Throwable) {
                       Result.failure<GeckoSession>(e)
