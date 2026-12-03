@@ -1,0 +1,2255 @@
+name: Build Claude Profiles APK
+
+# Run it from the "Actions" tab -> "Build Claude Profiles APK" -> "Run workflow".
+# v4.6: Share target (file manager > Share > Claude Profiles > pick account > new or continue chat),
+#       "Attach latest" buttons (newest download / newest file in storage, needs All files access),
+#       files are answered straight into the page file prompt (no picker), lowest-unused auto naming, Auto-share switch.
+# v4.5.1: removed leftover USE_TEXTURE_VIEW reference (build fix).
+# v4.5: Drag-and-drop bubbles, desktop mode, Files / Rules screens and storage permission removed.
+#       New "Copy file" button: pick any file, copy it to the clipboard as Text or Base64.
+# v4.4: Account info cards with a three-dot menu, mandatory "pending file / downloaded file" mark when leaving an account,
+#       5-hour auto reset of the mark, filters (All / Fresh / Pending / Used), list scroll position kept,
+#       pending accounts reopen the last visited chat link.
+# v4.3: Bubble Dragger (floating LATEST / PINNED file bubbles that drop a real file onto the page),
+#       Files screen, Rules screen, storage permission screen, built-in WebExtension bridge.
+# v4.2: downloads are saved to the Downloads folder.
+# v4.1: file-pick fix (copies picked files into app cache). Same signing key, so it updates in place.
+# v4.0: uses GeckoView (Firefox's engine) instead of the system WebView.
+# The build downloads the newest GeckoView and falls back to older ones if one fails.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Write app source
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/proj"
+          cd "$RUNNER_TEMP/proj"
+          cat > 'settings.gradle.kts' <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url = uri("https://maven.mozilla.org/maven2/") }
+              }
+          }
+          rootProject.name = "ClaudeProfiles"
+          include(":app")
+          EOF_FILE
+          cat > 'build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          EOF_FILE
+          cat > 'gradle.properties' <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          EOF_FILE
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          val geckoArtifact: String = (project.findProperty("geckoArtifact") as String?) ?: "geckoview"
+          val geckoVersion: String = (project.findProperty("geckoVersion") as String?)
+              ?: error("geckoVersion not set")
+
+          android {
+              namespace = "com.personal.claudeprofiles"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.personal.claudeprofiles"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 19
+                  versionName = "4.6"
+                  ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+              }
+
+              signingConfigs {
+                  create("release") {
+                      storeFile = rootProject.file("release.keystore")
+                      storePassword = "claudeprofiles"
+                      keyAlias = "key"
+                      keyPassword = "claudeprofiles"
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      isShrinkResources = false
+                      signingConfig = signingConfigs.getByName("release")
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+              lint {
+                  checkReleaseBuilds = false
+                  abortOnError = false
+              }
+              packaging {
+                  jniLibs { useLegacyPackaging = true }
+                  resources {
+                      excludes += setOf("/META-INF/{AL2.0,LGPL2.1}", "META-INF/LICENSE*", "META-INF/NOTICE*")
+                  }
+              }
+          }
+
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.3")
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("org.mozilla.geckoview:$geckoArtifact:$geckoVersion")
+          }
+          EOF_FILE
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+
+              <application
+                  android:allowBackup="false"
+                  android:largeHeap="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="Claude Profiles"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.App"
+                  android:usesCleartextTraffic="false">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:hardwareAccelerated="true"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density|layoutDirection"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="*/*" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND_MULTIPLE" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="*/*" />
+                      </intent-filter>
+                  </activity>
+                  <provider
+                      android:name=".ClipProvider"
+                      android:authorities="com.personal.claudeprofiles.clip"
+                      android:exported="false"
+                      android:grantUriPermissions="true" />
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/themes.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.App" parent="android:Theme.Material.Light.NoActionBar" />
+          </resources>
+          EOF_FILE
+          mkdir -p 'app/src/main/res/values-night'
+          cat > 'app/src/main/res/values-night/themes.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.App" parent="android:Theme.Material.NoActionBar" />
+          </resources>
+          EOF_FILE
+          cat > 'app/src/main/res/values/colors.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#FF0000</color>
+          </resources>
+          EOF_FILE
+          mkdir -p 'app/src/main/res/mipmap-anydpi-v26'
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+              <monochrome android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF_FILE
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+              <monochrome android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF_FILE
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/ic_launcher_foreground.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:strokeColor="#0000FF"
+                  android:strokeWidth="7.5"
+                  android:strokeLineCap="round"
+                  android:pathData="M54,54 L54.00,23.00" />
+              <path
+                  android:strokeColor="#0000FF"
+                  android:strokeWidth="6"
+                  android:strokeLineCap="round"
+                  android:pathData="M54,54 L66.00,33.22" />
+              <path
+                  android:strokeColor="#0000FF"
+                  android:strokeWidth="7"
+                  android:strokeLineCap="round"
+                  android:pathData="M54,54 L79.98,39.00" />
+              <path
+                  android:strokeColor="#0000FF"
+                  android:strokeWidth="6.5"
+                  android:strokeLineCap="round"
+                  android:pathData="M54,54 L79.00,54.00" />
+              <path
+                  android:strokeColor="#0000FF"
+                  android:strokeWidth="7.5"
+                  android:strokeLineCap="round"
+                  android:pathData="M54,54 L81.37,68.55" />
+              <path
+                  android:strokeColor="#0000FF"
+                  android:strokeWidth="6"
+                  android:strokeLineCap="round"
+                  android:pathData="M54,54 L66.19,73.51" />
+              <path
+                  android:strokeColor="#0000FF"
+                  android:strokeWidth="7"
+                  android:strokeLineCap="round"
+                  android:pathData="M54,54 L55.05,83.98" />
+              <path
+                  android:strokeColor="#0000FF"
+                  android:strokeWidth="6.5"
+                  android:strokeLineCap="round"
+                  android:pathData="M54,54 L42.26,76.07" />
+              <path
+                  android:strokeColor="#0000FF"
+                  android:strokeWidth="7.5"
+                  android:strokeLineCap="round"
+                  android:pathData="M54,54 L27.71,70.43" />
+              <path
+                  android:strokeColor="#0000FF"
+                  android:strokeWidth="6"
+                  android:strokeLineCap="round"
+                  android:pathData="M54,54 L30.01,54.84" />
+              <path
+                  android:strokeColor="#0000FF"
+                  android:strokeWidth="7"
+                  android:strokeLineCap="round"
+                  android:pathData="M54,54 L27.51,39.92" />
+              <path
+                  android:strokeColor="#0000FF"
+                  android:strokeWidth="6.5"
+                  android:strokeLineCap="round"
+                  android:pathData="M54,54 L40.75,32.80" />
+              <path
+                  android:fillColor="#0000FF"
+                  android:pathData="M54,54 m-8,0 a8,8 0 1,0 16,0 a8,8 0 1,0 -16,0" />
+          </vector>
+          EOF_FILE
+          mkdir -p 'app/src/main/assets/bd'
+          cat > 'app/src/main/assets/bd/manifest.json' <<'EOF_FILE'
+          {
+            "manifest_version": 2,
+            "name": "Chat Link Reporter",
+            "version": "2.0",
+            "description": "Reports the current page address to the app.",
+            "browser_specific_settings": {
+              "gecko": { "id": "bubble@dragger" }
+            },
+            "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons"],
+            "content_scripts": [
+              {
+                "matches": ["https://claude.ai/*", "https://*.claude.com/*"],
+                "js": ["content.js"],
+                "run_at": "document_idle",
+                "all_frames": false
+              }
+            ]
+          }
+          EOF_FILE
+          cat > 'app/src/main/assets/bd/content.js' <<'EOF_FILE'
+          (function () {
+            "use strict";
+            var port;
+            try {
+              port = browser.runtime.connectNative("browser");
+            } catch (e) {
+              return;
+            }
+
+            // Tell the app which address this page is on (chat pages change address without a reload).
+            var lastHref = "";
+            function sendLoc() {
+              try {
+                if (location.href !== lastHref) {
+                  lastHref = location.href;
+                  port.postMessage({ t: "loc", url: lastHref });
+                }
+              } catch (e) {}
+            }
+            var wantName = null;
+            var chip = null;
+            function removeChip() {
+              try { if (chip && chip.parentNode) chip.parentNode.removeChild(chip); } catch (e) {}
+              chip = null;
+            }
+            function showChip(text) {
+              removeChip();
+              chip = document.createElement("div");
+              chip.textContent = text;
+              chip.setAttribute("style", "position:fixed;right:12px;bottom:96px;z-index:2147483647;background:#d97757;color:#fff;font:600 14px sans-serif;padding:10px 16px;border-radius:22px;box-shadow:0 2px 8px rgba(0,0,0,.35);max-width:70vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;");
+              chip.addEventListener("click", function () {
+                var inp = document.querySelector('input[type="file"]');
+                if (inp) { inp.click(); }
+                else { chip.textContent = "Open the + menu and choose Upload a file. It attaches by itself."; }
+              });
+              (document.body || document.documentElement).appendChild(chip);
+            }
+            try {
+              port.onMessage.addListener(function (m) {
+                if (!m) return;
+                if (m.t === "staged") { wantName = m.name || "file"; showChip("Attach " + wantName); }
+                else if (m.t === "clear") { wantName = null; removeChip(); }
+              });
+            } catch (e) {}
+            setInterval(function () {
+              if (wantName && (!chip || !chip.isConnected)) showChip("Attach " + wantName);
+            }, 1000);
+            sendLoc();
+            setInterval(sendLoc, 1000);
+          })();
+          EOF_FILE
+          mkdir -p 'app/src/main/java/com/personal/claudeprofiles'
+          cat > 'app/src/main/java/com/personal/claudeprofiles/FileCopy.kt' <<'EOF_FILE'
+          package com.personal.claudeprofiles
+
+          import android.content.ClipData
+          import android.content.ClipDescription
+          import android.content.ClipboardManager
+          import android.content.ContentProvider
+          import android.content.ContentValues
+          import android.content.Context
+          import android.database.Cursor
+          import android.database.MatrixCursor
+          import android.net.Uri
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.ParcelFileDescriptor
+          import android.provider.OpenableColumns
+          import android.util.Base64
+          import android.widget.Toast
+          import java.io.File
+          import java.io.InputStream
+          import java.io.InputStreamReader
+          import java.io.PushbackInputStream
+          import java.io.Writer
+          import java.nio.ByteBuffer
+          import java.nio.CharBuffer
+          import java.nio.charset.Charset
+          import java.nio.charset.CodingErrorAction
+          import java.util.Locale
+
+          // Same limits as MS Notepad.
+          private const val DIRECT_BYTES = 192L * 1024     // up to this size, try a plain-text clip
+          private const val PLAIN_CHARS = 150000           // longer results go through the file-backed clip
+          private const val B64_RAW = 9216                 // multiple of 3, so Base64 chunks join cleanly
+
+          private const val CLIP_AUTH = "com.personal.claudeprofiles.clip"
+          private val CLIP_URI: Uri = Uri.parse("content://$CLIP_AUTH/copy/claude_copy.txt")
+
+          private fun clipFile(ctx: Context): File {
+              val d = File(ctx.cacheDir, "clip")
+              d.mkdirs()
+              return File(d, "copy.txt")
+          }
+
+          // The clipboard cannot hold much more than 1 MB of inline text, but it can hold a content:// uri.
+          // The app that pastes reads the whole file through this provider.
+          class ClipProvider : ContentProvider() {
+              override fun onCreate(): Boolean = true
+
+              override fun query(
+                  uri: Uri,
+                  projection: Array<out String>?,
+                  selection: String?,
+                  selectionArgs: Array<out String>?,
+                  sortOrder: String?
+              ): Cursor {
+                  val f = clipFile(context!!)
+                  val cols: Array<String> = projection?.map { it }?.toTypedArray()
+                      ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+                  val c = MatrixCursor(cols)
+                  val row = cols.map<String, Any?> {
+                      when (it) {
+                          OpenableColumns.DISPLAY_NAME -> "claude_copy.txt"
+                          OpenableColumns.SIZE -> f.length()
+                          else -> null
+                      }
+                  }
+                  c.addRow(row.toTypedArray())
+                  return c
+              }
+
+              override fun getType(uri: Uri): String = "text/plain"
+
+              override fun getStreamTypes(uri: Uri, mimeTypeFilter: String): Array<String>? =
+                  if (ClipDescription.compareMimeTypes("text/plain", mimeTypeFilter)) arrayOf("text/plain") else null
+
+              override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
+                  ParcelFileDescriptor.open(clipFile(context!!), ParcelFileDescriptor.MODE_READ_ONLY)
+
+              override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+              override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+              override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+          }
+
+          fun displayName(ctx: Context, uri: Uri): String {
+              var name: String? = null
+              try {
+                  ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                      if (c.moveToFirst()) name = c.getString(0)
+                  }
+              } catch (e: Throwable) { }
+              return name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "file"
+          }
+
+          // Fills the buffer as far as the stream allows; returns the number of bytes read.
+          private fun readFully(input: InputStream, buf: ByteArray): Int {
+              var got = 0
+              while (got < buf.size) {
+                  val n = input.read(buf, got, buf.size - got)
+                  if (n < 0) break
+                  got += n
+              }
+              return got
+          }
+
+          private enum class Kind { UTF8, U16LE, U16BE, ANSI, BINARY }
+
+          private class Detected(val kind: Kind, val bom: Int)
+
+          // MS Notepad's encoding detection, run on the first 64 KB.
+          private fun detect(s: ByteArray, n: Int): Detected {
+              fun at(i: Int) = s[i].toInt() and 0xFF
+              if (n >= 3 && at(0) == 0xEF && at(1) == 0xBB && at(2) == 0xBF) return Detected(Kind.UTF8, 3)
+              if (n >= 2 && at(0) == 0xFF && at(1) == 0xFE) return Detected(Kind.U16LE, 2)
+              if (n >= 2 && at(0) == 0xFE && at(1) == 0xFF) return Detected(Kind.U16BE, 2)
+              var nul = 0
+              var ctrl = 0
+              for (i in 0 until n) {
+                  val v = at(i)
+                  if (v == 0) nul++
+                  else if (v < 32 && v != 9 && v != 10 && v != 13 && v != 12 && v != 27) ctrl++
+              }
+              if (nul > 0 || ctrl * 50 > n) return Detected(Kind.BINARY, 0)
+              val decoder = Charsets.UTF_8.newDecoder()
+                  .onMalformedInput(CodingErrorAction.REPORT)
+                  .onUnmappableCharacter(CodingErrorAction.REPORT)
+              val result = decoder.decode(ByteBuffer.wrap(s, 0, n), CharBuffer.allocate(n + 1), false)
+              return Detected(if (result.isError) Kind.ANSI else Kind.UTF8, 0)
+          }
+
+          // Every byte becomes exactly one visible character.
+          private fun binaryChar(v: Int): Char = when {
+              v == 10 || v == 9 -> v.toChar()
+              v == 0 -> '·'
+              v < 32 -> (0x2400 + v).toChar()
+              v == 127 -> '␡'
+              v in 128..159 -> '·'
+              else -> v.toChar()
+          }
+
+          private class Counter(private val out: Writer) {
+              var chars = 0L
+              fun write(s: String) {
+                  out.write(s)
+                  chars += s.length
+              }
+          }
+
+          private fun writeBase64(input: InputStream, out: Counter) {
+              val buf = ByteArray(B64_RAW)
+              while (true) {
+                  val n = readFully(input, buf)
+                  if (n == 0) break
+                  out.write(Base64.encodeToString(buf, 0, n, Base64.NO_WRAP))
+                  if (n < buf.size) break
+              }
+          }
+
+          // Writes the file as text. Returns true when it was binary (shown as raw bytes).
+          private fun writeText(raw: InputStream, out: Counter): Boolean {
+              val input = PushbackInputStream(raw, 65536)
+              val head = ByteArray(65536)
+              val n = readFully(input, head)
+              val d = detect(head, n)
+              if (n > d.bom) input.unread(head, d.bom, n - d.bom)
+
+              if (d.kind == Kind.BINARY) {
+                  val buf = ByteArray(16384)
+                  while (true) {
+                      val got = input.read(buf)
+                      if (got < 0) break
+                      out.write(String(CharArray(got) { binaryChar(buf[it].toInt() and 0xFF) }))
+                  }
+                  return true
+              }
+
+              val charset: Charset = when (d.kind) {
+                  Kind.U16LE -> Charsets.UTF_16LE
+                  Kind.U16BE -> Charsets.UTF_16BE
+                  Kind.ANSI -> Charset.forName("windows-1252")
+                  else -> Charsets.UTF_8
+              }
+              val reader = InputStreamReader(input, charset)
+              val buf = CharArray(8192)
+              var afterCr = false
+              while (true) {
+                  val got = reader.read(buf)
+                  if (got < 0) break
+                  // CRLF and CR become LF, also when the pair is split between two reads.
+                  val sb = StringBuilder(got)
+                  for (i in 0 until got) {
+                      val c = buf[i]
+                      if (c == '\r') sb.append('\n')
+                      else if (!(c == '\n' && afterCr)) sb.append(c)
+                      afterCr = c == '\r'
+                  }
+                  out.write(sb.toString())
+              }
+              return false
+          }
+
+          @Volatile private var copying = false
+
+          // Reads the picked file off the main thread, then puts it on the clipboard.
+          fun copyFileToClipboard(context: Context, uri: Uri, asBase64: Boolean, setStatus: (String?) -> Unit) {
+              val ctx = context.applicationContext
+              val main = Handler(Looper.getMainLooper())
+              fun say(msg: String) {
+                  setStatus(msg)
+                  Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+              }
+              if (copying) {
+                  say("A copy is already running")
+                  return
+              }
+              copying = true
+              setStatus("Copying...")
+              Thread {
+                  try {
+                      val name = displayName(ctx, uri)
+                      val tmp = File(clipFile(ctx).parentFile, "copy.tmp")
+                      var binary = false
+                      var chars = 0L
+                      var bytes = 0L
+                      val input = ctx.contentResolver.openInputStream(uri) ?: throw java.io.IOException("cannot open file")
+                      input.use { raw ->
+                          val counted = object : java.io.FilterInputStream(raw) {
+                              override fun read(): Int = super.read().also { if (it >= 0) bytes++ }
+                              override fun read(b: ByteArray, off: Int, len: Int): Int =
+                                  super.read(b, off, len).also { if (it > 0) bytes += it }
+                          }
+                          tmp.bufferedWriter(Charsets.UTF_8).use { w ->
+                              val out = Counter(w)
+                              if (asBase64) {
+                                  writeBase64(counted, out)
+                              } else {
+                                  binary = writeText(counted, out)
+                              }
+                              chars = out.chars
+                          }
+                      }
+                      val target = clipFile(ctx)
+                      if (!tmp.renameTo(target)) {
+                          tmp.copyTo(target, overwrite = true)
+                          tmp.delete()
+                      }
+                      val inline = if (bytes <= DIRECT_BYTES && chars <= PLAIN_CHARS) target.readText(Charsets.UTF_8) else null
+                      main.post {
+                          copying = false
+                          try {
+                              val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                              val clip = if (inline != null) ClipData.newPlainText("Claude Profiles", inline)
+                              else ClipData.newUri(ctx.contentResolver, "Claude Profiles", CLIP_URI)
+                              cm.setPrimaryClip(clip)
+                              var msg = "Copied " + name + " as " + (if (asBase64) "Base64" else "text") +
+                                  " (" + String.format(Locale.US, "%,d", chars) + " characters). Long-press the message box and Paste."
+                              if (binary) msg += " This is a binary file: use Base64 if Claude needs the exact bytes."
+                              say(msg)
+                          } catch (e: Throwable) {
+                              say("Clipboard error: " + e.toString())
+                          }
+                      }
+                  } catch (e: Throwable) {
+                      main.post {
+                          copying = false
+                          say("Copy failed: " + e.toString())
+                      }
+                  }
+              }.start()
+          }
+          EOF_FILE
+          cat > 'app/src/main/java/com/personal/claudeprofiles/Share.kt' <<'EOF_FILE'
+          package com.personal.claudeprofiles
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.setValue
+          import java.io.File
+
+          // A file waiting for the next file prompt in the page (a copy inside the app cache).
+          object Staged {
+              var uri by mutableStateOf<Uri?>(null)
+              var name by mutableStateOf("")
+          }
+
+          // A file shared to the app from another app; waits for the account choice.
+          object Incoming {
+              var uri by mutableStateOf<Uri?>(null)
+              var name by mutableStateOf("")
+          }
+
+          class LatestFile(val file: File, val time: Long)
+
+          fun copyAsync(ctx: Context, src: Uri, done: (Uri?) -> Unit) {
+              val app = ctx.applicationContext
+              val main = Handler(Looper.getMainLooper())
+              Thread {
+                  val c = copyToCache(app, src)
+                  main.post { done(c) }
+              }.start()
+          }
+
+          fun stageFile(ctx: Context, src: Uri, say: (String) -> Unit) {
+              say("Preparing file...")
+              copyAsync(ctx, src) { c ->
+                  if (c != null) {
+                      Staged.name = c.lastPathSegment ?: "file"
+                      Staged.uri = c
+                      say("Ready: " + Staged.name)
+                  } else {
+                      say("Could not read that file.")
+                  }
+              }
+          }
+
+          fun clearStaged() {
+              Staged.uri = null
+              Staged.name = ""
+          }
+
+          @Suppress("DEPRECATION")
+          fun sharedUri(i: Intent?): Uri? {
+              if (i == null) return null
+              val a = i.action
+              if (a != Intent.ACTION_SEND && a != Intent.ACTION_SEND_MULTIPLE) return null
+              var u: Uri? = null
+              try {
+                  u = if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                  else i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+              } catch (e: Throwable) { }
+              if (u == null) {
+                  try {
+                      val cd = i.clipData
+                      if (cd != null && cd.itemCount > 0) u = cd.getItemAt(0).uri
+                  } catch (e: Throwable) { }
+              }
+              return u
+          }
+
+          fun hasFileAccess(ctx: Context): Boolean =
+              if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+              else ctx.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+          fun requestFileAccess(ctx: Context) {
+              try {
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      try {
+                          ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + ctx.packageName)))
+                      } catch (e: Throwable) {
+                          ctx.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                      }
+                  } else {
+                      (ctx as? Activity)?.requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), 7)
+                  }
+              } catch (e: Throwable) { }
+          }
+
+          // Newest files in Download, Documents and the root of internal storage.
+          // A plain file listing, because MediaStore does not list html or zip files.
+          fun scanLatest(): List<LatestFile> {
+              val out = ArrayList<LatestFile>()
+              try {
+                  val root = Environment.getExternalStorageDirectory()
+                  for (d in listOf(File(root, "Download"), File(root, "Documents"), root)) {
+                      d.listFiles()?.forEach { f ->
+                          if (f.isFile && !f.name.startsWith(".") && f.length() > 0L) out.add(LatestFile(f, f.lastModified()))
+                      }
+                  }
+              } catch (e: Throwable) { }
+              return out.distinctBy { it.file.absolutePath }.sortedByDescending { it.time }.take(40)
+          }
+
+          // Downloads made by this app land in the public Download folder, so this is the newest of those too.
+          fun newestInDownloads(list: List<LatestFile>): LatestFile? {
+              val dl = File(Environment.getExternalStorageDirectory(), "Download").absolutePath
+              return list.firstOrNull { it.file.parentFile?.absolutePath == dl }
+          }
+          EOF_FILE
+
+          cat > 'app/src/main/java/com/personal/claudeprofiles/MainActivity.kt' <<'EOF_FILE'
+          package com.personal.claudeprofiles
+
+          import android.app.Activity
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.webkit.MimeTypeMap
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.BackHandler
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.horizontalScroll
+          import androidx.compose.foundation.isSystemInDarkTheme
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.PaddingValues
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.imePadding
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.systemBarsPadding
+          import androidx.compose.foundation.layout.width
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.LazyListState
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.lazy.rememberLazyListState
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.AlertDialog
+          import androidx.compose.material3.Card
+          import androidx.compose.material3.Checkbox
+          import androidx.compose.material3.DropdownMenu
+          import androidx.compose.material3.DropdownMenuItem
+          import androidx.compose.material3.ExperimentalMaterial3Api
+          import androidx.compose.material3.ExtendedFloatingActionButton
+          import androidx.compose.material3.FilterChip
+          import androidx.compose.material3.LinearProgressIndicator
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.OutlinedTextField
+          import androidx.compose.material3.Scaffold
+          import androidx.compose.material3.Surface
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.TextButton
+          import androidx.compose.material3.TopAppBar
+          import androidx.compose.material3.darkColorScheme
+          import androidx.compose.material3.lightColorScheme
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.DisposableEffect
+          import androidx.compose.runtime.LaunchedEffect
+          import androidx.compose.runtime.MutableState
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableIntStateOf
+          import androidx.compose.runtime.mutableLongStateOf
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.remember
+          import androidx.compose.runtime.rememberUpdatedState
+          import androidx.compose.runtime.saveable.rememberSaveable
+          import androidx.compose.runtime.setValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextAlign
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.compose.ui.viewinterop.AndroidView
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import androidx.compose.foundation.layout.widthIn
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.runtime.key
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import org.mozilla.geckoview.AllowOrDeny
+          import org.mozilla.geckoview.GeckoResult
+          import org.mozilla.geckoview.GeckoRuntime
+          import org.mozilla.geckoview.GeckoSession
+          import org.mozilla.geckoview.GeckoSessionSettings
+          import org.mozilla.geckoview.GeckoView
+          import org.mozilla.geckoview.WebExtension
+          import java.io.File
+          import java.security.SecureRandom
+
+          private const val HOME_URL = "https://claude.ai/new"
+          private const val EXT_URI = "resource://android/assets/bd/"
+          private const val EXT_ID = "bubble@dragger"
+          // Bumped from MainActivity.onResume so the list can refresh its timers.
+          object Tick {
+              var n by mutableIntStateOf(0)
+          }
+
+          // Account marks. A mark other than FRESH expires RESET_MS after the account was last opened / marked.
+          const val ST_FRESH = 0
+          const val ST_PENDING = 1
+          const val ST_USED = 2
+          const val RESET_MS = 5L * 60 * 60 * 1000
+
+          // "acct" + hex id: letters and digits only, used by Gecko as the isolated storage id.
+          data class Account(
+              val id: String,
+              val name: String,
+              val status: Int = ST_FRESH,
+              val openedAt: Long = 0L,
+              val activeAt: Long = 0L,
+              val lastUrl: String = ""
+          ) {
+              val ctxId: String get() = "acct$id"
+
+              // The mark that counts right now (a mark older than 5 hours counts as fresh).
+              fun eff(now: Long): Int = if (status != ST_FRESH && now - activeAt > RESET_MS) ST_FRESH else status
+
+              fun leftMs(now: Long): Long = (activeAt + RESET_MS - now).coerceAtLeast(0L)
+          }
+
+          fun formatSpan(ms: Long): String {
+              val m = ms / 60000
+              return when {
+                  m < 1 -> "under 1 min"
+                  m < 60 -> "$m min"
+                  m < 1440 -> "${m / 60}h ${m % 60}m"
+                  else -> "${m / 1440}d ${(m % 1440) / 60}h"
+              }
+          }
+
+          class Store(ctx: Context) {
+              private val sp = ctx.getSharedPreferences("accounts", Context.MODE_PRIVATE)
+
+              fun load(): List<Account> = try {
+                  val arr = JSONArray(sp.getString("list", "[]"))
+                  (0 until arr.length()).map {
+                      val o = arr.getJSONObject(it)
+                      Account(
+                          id = o.getString("id"),
+                          name = o.getString("name"),
+                          status = o.optInt("st", ST_FRESH),
+                          openedAt = o.optLong("opened", 0L),
+                          activeAt = o.optLong("active", 0L),
+                          lastUrl = o.optString("url", "")
+                      )
+                  }
+              } catch (e: Exception) {
+                  emptyList()
+              }
+
+              fun save(list: List<Account>) {
+                  val arr = JSONArray()
+                  list.forEach {
+                      arr.put(
+                          JSONObject()
+                              .put("id", it.id)
+                              .put("name", it.name)
+                              .put("st", it.status)
+                              .put("opened", it.openedAt)
+                              .put("active", it.activeAt)
+                              .put("url", it.lastUrl)
+                      )
+                  }
+                  sp.edit().putString("list", arr.toString()).commit()
+              }
+
+              fun autoShare(): Boolean = sp.getBoolean("autoshare", false)
+
+              fun setAutoShare(v: Boolean) {
+                  sp.edit().putBoolean("autoshare", v).commit()
+              }
+
+              fun nextNumber(): Int {
+                  val n = sp.getInt("counter", 0) + 1
+                  sp.edit().putInt("counter", n).commit()
+                  return n
+              }
+
+              // The account that was opened and not yet marked (survives the app being closed).
+              fun unmarked(): String? = sp.getString("unmarked", null)
+
+              fun setUnmarked(id: String?) {
+                  if (id == null) sp.edit().remove("unmarked").commit()
+                  else sp.edit().putString("unmarked", id).commit()
+              }
+          }
+
+          fun newId(): String {
+              val b = ByteArray(6)
+              SecureRandom().nextBytes(b)
+              return b.joinToString("") { "%02x".format(it) }
+          }
+
+          // One Gecko engine for the whole app, plus the built-in chat link extension.
+          object Engine {
+              @Volatile private var rt: GeckoRuntime? = null
+
+              // 0 = installing, 1 = ready, 2 = failed (sessions still work, the last chat link is just not saved)
+              var extState by mutableIntStateOf(0)
+              var ext by mutableStateOf<WebExtension?>(null)
+              var extError by mutableStateOf("")
+
+              @Synchronized
+              fun get(ctx: Context): GeckoRuntime {
+                  rt?.let { return it }
+                  val r = GeckoRuntime.create(ctx.applicationContext)
+                  rt = r
+                  installExtension(r)
+                  return r
+              }
+
+              private fun installExtension(r: GeckoRuntime) {
+                  val main = android.os.Handler(android.os.Looper.getMainLooper())
+                  try {
+                      r.webExtensionController.ensureBuiltIn(EXT_URI, EXT_ID).then(
+                          object : GeckoResult.OnValueListener<WebExtension, Void> {
+                              override fun onValue(value: WebExtension?): GeckoResult<Void>? {
+                                  main.post {
+                                      ext = value
+                                      extState = if (value != null) 1 else 2
+                                  }
+                                  return null
+                              }
+                          },
+                          object : GeckoResult.OnExceptionListener<Void> {
+                              override fun onException(exception: Throwable): GeckoResult<Void>? {
+                                  main.post {
+                                      extError = exception.toString()
+                                      extState = 2
+                                  }
+                                  return null
+                              }
+                          }
+                      )
+                  } catch (e: Throwable) {
+                      extError = e.toString()
+                      extState = 2
+                  }
+              }
+          }
+
+          // Best effort: wipe the saved login of a deleted account (looked up by name so a missing method can never break the build).
+          fun wipeContext(ctx: Context, ctxId: String) {
+              try {
+                  val rt = Engine.get(ctx)
+                  val sc = rt.javaClass.getMethod("getStorageController").invoke(rt) ?: return
+                  sc.javaClass.getMethod("clearDataForSessionContext", String::class.java).invoke(sc, ctxId)
+              } catch (e: Throwable) {
+              }
+          }
+
+          fun isAllowedLink(s: String): Boolean = try {
+              val u = Uri.parse(s)
+              val h = (u.host ?: "").lowercase()
+              u.scheme == "https" && (h == "claude.ai" || h.endsWith(".claude.ai") || h == "claude.com" || h.endsWith(".claude.com"))
+          } catch (e: Throwable) {
+              false
+          }
+
+          fun readClipboard(ctx: Context): String = try {
+              val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+              val clip = cm.primaryClip
+              if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(ctx).toString() else ""
+          } catch (e: Throwable) {
+              ""
+          }
+
+          // Your file picker: opens the system file manager for <input type="file">.
+          fun pickerIntent(mimeTypes: Array<String>?, multiple: Boolean): Intent {
+              val types = LinkedHashSet<String>()
+              mimeTypes?.forEach { raw ->
+                  raw.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }.forEach { t ->
+                      if (t.contains("/")) {
+                          types.add(t)
+                      } else if (t.startsWith(".")) {
+                          MimeTypeMap.getSingleton().getMimeTypeFromExtension(t.substring(1))?.let { types.add(it) }
+                      }
+                  }
+              }
+              return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                  addCategory(Intent.CATEGORY_OPENABLE)
+                  type = "*/*"
+                  if (types.isNotEmpty() && !types.contains("*/*")) {
+                      putExtra(Intent.EXTRA_MIME_TYPES, types.toTypedArray())
+                  }
+                  putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
+              }
+          }
+
+          // Copies a picked document (content:// or file://) into the app cache and returns a file:// uri (null on failure).
+          fun copyToCache(ctx: Context, uri: Uri): Uri? = try {
+              var name = "file"
+              if (uri.scheme == "file") {
+                  name = uri.lastPathSegment ?: "file"
+              } else {
+                  try {
+                      ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                          if (c.moveToFirst()) c.getString(0)?.let { name = it }
+                      }
+                  } catch (e: Throwable) { }
+              }
+              name = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifEmpty { "file" }
+              val root = java.io.File(ctx.cacheDir, "picked")
+              // tidy up copies older than a day
+              val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+              root.listFiles()?.forEach { if (it.lastModified() < cutoff) it.deleteRecursively() }
+              val dir = java.io.File(root, newId())
+              dir.mkdirs()
+              val out = java.io.File(dir, name)
+              val input = ctx.contentResolver.openInputStream(uri)
+              if (input == null) {
+                  null
+              } else {
+                  input.use { i -> out.outputStream().use { o -> i.copyTo(o) } }
+                  Uri.fromFile(out)
+              }
+          } catch (e: Throwable) {
+              null
+          }
+
+          // Saves a download to the public Downloads folder, off the main thread.
+          fun saveDownload(ctx: Context, response: org.mozilla.geckoview.WebResponse, setStatus: (String?) -> Unit) {
+              val main = android.os.Handler(android.os.Looper.getMainLooper())
+              fun say(msg: String) {
+                  main.post {
+                      setStatus(msg)
+                      android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show()
+                  }
+              }
+              val body = response.body
+              if (body == null) {
+                  say("Download failed: no data received.")
+                  return
+              }
+              val headers = HashMap<String, String>()
+              try { response.headers.forEach { (k, v) -> headers[k.lowercase()] = v } } catch (e: Throwable) { }
+              val uriStr = response.uri
+              Thread {
+                  try {
+                      // file name: Content-Disposition, else the link, else "download"
+                      var name: String? = null
+                      val cd = headers["content-disposition"]
+                      if (cd != null) {
+                          Regex("filename\\*\\s*=\\s*[^']*'[^']*'([^;]+)", RegexOption.IGNORE_CASE).find(cd)?.let {
+                              name = try { java.net.URLDecoder.decode(it.groupValues[1].trim().trim('"'), "UTF-8") } catch (e: Throwable) { null }
+                          }
+                          if (name == null) {
+                              Regex("filename\\s*=\\s*\"?([^\";]+)\"?", RegexOption.IGNORE_CASE).find(cd)?.let {
+                                  name = it.groupValues[1].trim()
+                              }
+                          }
+                      }
+                      if (name.isNullOrBlank()) {
+                          name = try { Uri.parse(uriStr).lastPathSegment } catch (e: Throwable) { null }
+                      }
+                      var fileName = (name ?: "").replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+                      if (fileName.isEmpty() || fileName.length > 100 && !fileName.contains(".")) fileName = "download"
+
+                      var mime = (headers["content-type"] ?: "").substringBefore(";").trim().lowercase()
+                      if (mime.isEmpty() || mime == "application/octet-stream") {
+                          val ext = fileName.substringAfterLast('.', "")
+                          mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.lowercase()) ?: "application/octet-stream"
+                      }
+                      if (!fileName.contains(".")) {
+                          MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.let { fileName = "$fileName.$it" }
+                      }
+
+                      if (android.os.Build.VERSION.SDK_INT >= 29) {
+                          val values = android.content.ContentValues().apply {
+                              put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName)
+                              put(android.provider.MediaStore.Downloads.MIME_TYPE, mime)
+                              put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS)
+                              put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+                          }
+                          val resolver = ctx.contentResolver
+                          val target = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                              ?: throw java.io.IOException("could not create file")
+                          try {
+                              resolver.openOutputStream(target)!!.use { o -> body.use { i -> i.copyTo(o) } }
+                              val done = android.content.ContentValues()
+                              done.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                              resolver.update(target, done, null, null)
+                          } catch (e: Throwable) {
+                              try { resolver.delete(target, null, null) } catch (e2: Throwable) { }
+                              throw e
+                          }
+                      } else {
+                          val dir = ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+                              ?: throw java.io.IOException("no storage")
+                          dir.mkdirs()
+                          java.io.File(dir, fileName).outputStream().use { o -> body.use { i -> i.copyTo(o) } }
+                      }
+                      say("Saved to Downloads: $fileName")
+                  } catch (e: Throwable) {
+                      try { body.close() } catch (e2: Throwable) { }
+                      say("Download failed: " + e.toString())
+                  }
+              }.start()
+          }
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  enableEdgeToEdge()
+                  handleShare(intent)
+                  val store = Store(applicationContext)
+                  // Start the engine and install the built-in extension right away.
+                  try { Engine.get(applicationContext) } catch (e: Throwable) { }
+                  setContent {
+                      MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                          Surface(Modifier.fillMaxSize()) { App(store) }
+                      }
+                  }
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  handleShare(intent)
+              }
+
+              private fun handleShare(i: Intent?) {
+                  val u = sharedUri(i) ?: return
+                  copyAsync(applicationContext, u) { c ->
+                      if (c != null) {
+                          Incoming.name = c.lastPathSegment ?: "file"
+                          Incoming.uri = c
+                      } else {
+                          android.widget.Toast.makeText(applicationContext, "Could not read the shared file.", android.widget.Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  Tick.n = Tick.n + 1
+              }
+          }
+
+          @Composable
+          fun App(store: Store) {
+              val ctx = LocalContext.current
+              var accounts by remember { mutableStateOf(store.load()) }
+              var openId by remember { mutableStateOf<String?>(null) }
+              var closing by remember { mutableStateOf(false) }
+              var startMode by remember { mutableIntStateOf(0) }
+              var nonce by remember { mutableIntStateOf(0) }
+              var autoShare by remember { mutableStateOf(store.autoShare()) }
+              var unmarkedId by remember { mutableStateOf(store.unmarked()) }
+              var filter by rememberSaveable { mutableIntStateOf(0) }
+              // Hoisted here so the scroll position survives opening an account and coming back.
+              val listState = rememberLazyListState()
+              var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+              LaunchedEffect(Tick.n) {
+                  while (true) {
+                      now = System.currentTimeMillis()
+                      delay(30000)
+                  }
+              }
+
+              fun updateAcc(id: String, f: (Account) -> Account) {
+                  accounts = accounts.map { if (it.id == id) f(it) else it }
+                  store.save(accounts)
+              }
+
+              fun finishAccount(id: String, pending: Boolean) {
+                  val t = System.currentTimeMillis()
+                  updateAcc(id) { it.copy(status = if (pending) ST_PENDING else ST_USED, activeAt = t) }
+                  store.setUnmarked(null)
+                  unmarkedId = null
+                  closing = false
+                  openId = null
+                  now = t
+              }
+
+              // mode 0 = normal, 1 = new chat, 2 = continue the last chat
+              fun openAccount(a: Account, mode: Int) {
+                  val t = System.currentTimeMillis()
+                  val st = a.eff(t)
+                  updateAcc(a.id) {
+                      it.copy(
+                          status = st,
+                          lastUrl = if (st == ST_FRESH && mode != 2) "" else it.lastUrl,
+                          openedAt = t,
+                          activeAt = t
+                      )
+                  }
+                  store.setUnmarked(a.id)
+                  unmarkedId = a.id
+                  closing = false
+                  startMode = mode
+                  nonce = nonce + 1
+                  openId = a.id
+              }
+
+              fun pickShared(a: Account, mode: Int) {
+                  Staged.uri = Incoming.uri
+                  Staged.name = Incoming.name
+                  Incoming.uri = null
+                  openAccount(a, mode)
+              }
+
+              LaunchedEffect(Incoming.uri) {
+                  if (Incoming.uri != null && autoShare && accounts.isNotEmpty()) {
+                      val last = accounts.maxByOrNull { it.openedAt }
+                      if (last != null) pickShared(last, 1)
+                  }
+              }
+
+              val open = accounts.firstOrNull { it.id == openId }
+              // An account that was left (or the app closed) without a mark: ask on the list screen.
+              val leftUnmarked = if (open == null) accounts.firstOrNull { it.id == unmarkedId } else null
+
+              Box(Modifier.fillMaxSize()) {
+                  if (open != null) {
+                      key(nonce) {
+                      AccountScreen(
+                          account = open,
+                          startMode = startMode,
+                          onRequestClose = { closing = true },
+                          onChatUrl = { url ->
+                              val cur = accounts.firstOrNull { it.id == open.id }
+                              if (cur != null && cur.lastUrl != url) {
+                                  updateAcc(open.id) { it.copy(lastUrl = url) }
+                              }
+                          }
+                      )
+                      }
+                  } else {
+                      ListScreen(
+                          accounts = accounts,
+                          now = now,
+                          filter = filter,
+                          onFilter = { filter = it },
+                          autoShare = autoShare,
+                          onToggleAuto = { autoShare = !autoShare; store.setAutoShare(autoShare) },
+                          listState = listState,
+                          onOpen = { a -> openAccount(a, 0) },
+                              onAdd = {
+                                  val used = accounts.map { it.name }.toSet()
+                                  var n = 1
+                                  while (used.contains("Account $n")) n++
+                                  accounts = accounts + Account(newId(), "Account $n")
+                                  store.save(accounts)
+                              },
+                              onRename = { acc, name -> updateAcc(acc.id) { it.copy(name = name) } },
+                              onDelete = { acc ->
+                                  accounts = accounts.filterNot { it.id == acc.id }
+                                  store.save(accounts)
+                                  if (unmarkedId == acc.id) {
+                                      store.setUnmarked(null)
+                                      unmarkedId = null
+                                  }
+                                  wipeContext(ctx, acc.ctxId)
+                              },
+                              onSetStatus = { acc, st ->
+                                  val t = System.currentTimeMillis()
+                                  updateAcc(acc.id) {
+                                      it.copy(
+                                          status = st,
+                                          activeAt = t,
+                                          lastUrl = if (st == ST_FRESH) "" else it.lastUrl
+                                      )
+                                  }
+                              }
+                      )
+                  }
+
+                  if (Incoming.uri != null && !autoShare) {
+                      ShareSheet(
+                          fileName = Incoming.name,
+                          accounts = accounts,
+                          now = now,
+                          onPick = { a, mode -> pickShared(a, mode) },
+                          onCancel = { Incoming.uri = null }
+                      )
+                  }
+
+                  if (open != null && closing) {
+                      MarkDialog(
+                          accountName = open.name,
+                          canStay = true,
+                          onStay = { closing = false },
+                          onMark = { pending -> finishAccount(open.id, pending) }
+                      )
+                  } else if (leftUnmarked != null && Incoming.uri == null) {
+                      MarkDialog(
+                          accountName = leftUnmarked.name,
+                          canStay = false,
+                          onStay = { },
+                          onMark = { pending -> finishAccount(leftUnmarked.id, pending) }
+                      )
+                  }
+              }
+          }
+
+          @Composable
+          fun CheckRow(label: String, checked: Boolean, onPick: () -> Unit) {
+              Row(
+                  Modifier.fillMaxWidth().clickable(onClick = onPick),
+                  verticalAlignment = Alignment.CenterVertically
+              ) {
+                  Checkbox(checked = checked, onCheckedChange = { onPick() })
+                  Text(label)
+              }
+          }
+
+          @Composable
+          fun ShareSheet(
+              fileName: String,
+              accounts: List<Account>,
+              now: Long,
+              onPick: (Account, Int) -> Unit,
+              onCancel: () -> Unit
+          ) {
+              val sorted = accounts.sortedByDescending { it.openedAt }
+              AlertDialog(
+                  onDismissRequest = onCancel,
+                  title = { Text("Send " + fileName, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                  text = {
+                      if (sorted.isEmpty()) {
+                          Text("No accounts yet. Add one in the app first.")
+                      } else {
+                          Column(Modifier.verticalScroll(rememberScrollState())) {
+                              Text("Tap an account for a new chat. Continue reopens its last chat.", style = MaterialTheme.typography.bodySmall)
+                              Spacer(Modifier.height(8.dp))
+                              sorted.forEach { a ->
+                                  val st = a.eff(now)
+                                  val canContinue = a.lastUrl.isNotEmpty() && isAllowedLink(a.lastUrl)
+                                  Card(Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { onPick(a, 1) }) {
+                                      Row(
+                                          Modifier.padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                                          verticalAlignment = Alignment.CenterVertically
+                                      ) {
+                                          Column(Modifier.weight(1f)) {
+                                              Text(a.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                              Spacer(Modifier.height(2.dp))
+                                              StatusPill(st)
+                                          }
+                                          TextButton(onClick = { onPick(a, 2) }, enabled = canContinue) { Text("Continue") }
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  },
+                  confirmButton = { },
+                  dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } }
+              )
+          }
+
+          // Must be answered before leaving an account. 1 = pending file / message, 2 = downloaded file (account becomes "used").
+          @Composable
+          fun MarkDialog(accountName: String, canStay: Boolean, onStay: () -> Unit, onMark: (Boolean) -> Unit) {
+              var choice by remember { mutableIntStateOf(0) }
+              AlertDialog(
+                  onDismissRequest = { },
+                  title = { Text("Mark \"$accountName\"") },
+                  text = {
+                      Column {
+                          Text("What is the state of this account before you leave it?")
+                          Spacer(Modifier.height(8.dp))
+                          CheckRow("Pending file / message (still need something)", choice == 1) { choice = 1 }
+                          CheckRow("Downloaded file (marks the account used)", choice == 2) { choice = 2 }
+                      }
+                  },
+                  confirmButton = {
+                      TextButton(onClick = { onMark(choice == 1) }, enabled = choice != 0) { Text("Save and leave") }
+                  },
+                  dismissButton = {
+                      if (canStay) TextButton(onClick = onStay) { Text("Stay") }
+                  }
+              )
+          }
+
+          @Composable
+          fun StatusPill(st: Int) {
+              val label = when (st) {
+                  ST_PENDING -> "PENDING"
+                  ST_USED -> "USED"
+                  else -> "FRESH"
+              }
+              val c = when (st) {
+                  ST_PENDING -> Color(0xFFEF6C00)
+                  ST_USED -> Color(0xFF546E7A)
+                  else -> Color(0xFF2E7D32)
+              }
+              Text(
+                  label,
+                  color = Color.White,
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                  modifier = Modifier
+                      .clip(RoundedCornerShape(50))
+                      .background(c)
+                      .padding(horizontal = 8.dp, vertical = 2.dp)
+              )
+          }
+
+          @Composable
+          fun AccountCard(
+              a: Account,
+              now: Long,
+              onOpen: () -> Unit,
+              onRename: () -> Unit,
+              onDelete: () -> Unit,
+              onSetStatus: (Int) -> Unit
+          ) {
+              val st = a.eff(now)
+              var menu by remember { mutableStateOf(false) }
+              val detail = when (st) {
+                  ST_PENDING -> if (a.lastUrl.isNotEmpty()) "Waiting for a file or message. Reopens its last chat." else "Waiting for a file or message. No chat link saved yet."
+                  ST_USED -> "File downloaded."
+                  else -> "Ready to use."
+              }
+              val opened = if (a.openedAt == 0L) "Never opened" else "Opened " + formatSpan(now - a.openedAt) + " ago"
+              val reset = if (st != ST_FRESH) "  |  Resets in " + formatSpan(a.leftMs(now)) else ""
+              Card(Modifier.fillMaxWidth().clickable(onClick = onOpen)) {
+                  Row(
+                      Modifier.padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 2.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                  ) {
+                      Column(Modifier.weight(1f)) {
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Text(
+                                  a.name,
+                                  style = MaterialTheme.typography.titleMedium,
+                                  maxLines = 1,
+                                  overflow = TextOverflow.Ellipsis,
+                                  modifier = Modifier.weight(1f, fill = false)
+                              )
+                              Spacer(Modifier.width(8.dp))
+                              StatusPill(st)
+                          }
+                          Spacer(Modifier.height(2.dp))
+                          Text(
+                              detail,
+                              style = MaterialTheme.typography.bodySmall,
+                              color = MaterialTheme.colorScheme.onSurfaceVariant,
+                              maxLines = 2,
+                              overflow = TextOverflow.Ellipsis
+                          )
+                          Text(
+                              opened + reset,
+                              style = MaterialTheme.typography.bodySmall,
+                              color = MaterialTheme.colorScheme.onSurfaceVariant,
+                              maxLines = 1,
+                              overflow = TextOverflow.Ellipsis
+                          )
+                      }
+                      Box {
+                          TextButton(
+                              onClick = { menu = true },
+                              contentPadding = PaddingValues(horizontal = 12.dp)
+                          ) { Text("\u22EE", fontSize = 22.sp) }
+                          DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                              DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; onRename() })
+                              DropdownMenuItem(
+                                  text = { Text("Mark fresh") },
+                                  enabled = st != ST_FRESH,
+                                  onClick = { menu = false; onSetStatus(ST_FRESH) }
+                              )
+                              DropdownMenuItem(
+                                  text = { Text("Mark pending download") },
+                                  enabled = st != ST_PENDING,
+                                  onClick = { menu = false; onSetStatus(ST_PENDING) }
+                              )
+                              DropdownMenuItem(
+                                  text = { Text("Mark used") },
+                                  enabled = st != ST_USED,
+                                  onClick = { menu = false; onSetStatus(ST_USED) }
+                              )
+                              DropdownMenuItem(text = { Text("Delete") }, onClick = { menu = false; onDelete() })
+                          }
+                      }
+                  }
+              }
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun ListScreen(
+              accounts: List<Account>,
+              now: Long,
+              filter: Int,
+              onFilter: (Int) -> Unit,
+              autoShare: Boolean,
+              onToggleAuto: () -> Unit,
+              listState: LazyListState,
+              onOpen: (Account) -> Unit,
+              onAdd: () -> Unit,
+              onRename: (Account, String) -> Unit,
+              onDelete: (Account) -> Unit,
+              onSetStatus: (Account, Int) -> Unit
+          ) {
+              var renaming by remember { mutableStateOf<Account?>(null) }
+              var deleting by remember { mutableStateOf<Account?>(null) }
+
+              val shown = remember(accounts, filter, now) {
+                  if (filter == 0) accounts else accounts.filter { it.eff(now) == filter - 1 }
+              }
+              val nFresh = accounts.count { it.eff(now) == ST_FRESH }
+              val nPending = accounts.count { it.eff(now) == ST_PENDING }
+              val nUsed = accounts.count { it.eff(now) == ST_USED }
+
+              Scaffold(
+                  topBar = {
+                      TopAppBar(
+                          title = { Text("Accounts") },
+                          actions = { TextButton(onClick = onToggleAuto) { Text(if (autoShare) "Auto-share: ON" else "Auto-share: OFF") } },
+                      )
+                  },
+
+                  floatingActionButton = {
+                      ExtendedFloatingActionButton(onClick = onAdd) { Text("+ Add account") }
+                  }
+              ) { pad ->
+                  Column(Modifier.fillMaxSize().padding(pad)) {
+                      Row(
+                          Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
+                          horizontalArrangement = Arrangement.spacedBy(8.dp)
+                      ) {
+                          FilterChip(selected = filter == 0, onClick = { onFilter(0) }, label = { Text("All ${accounts.size}") })
+                          FilterChip(selected = filter == 1, onClick = { onFilter(1) }, label = { Text("Fresh $nFresh") })
+                          FilterChip(selected = filter == 2, onClick = { onFilter(2) }, label = { Text("Pending $nPending") })
+                          FilterChip(selected = filter == 3, onClick = { onFilter(3) }, label = { Text("Used $nUsed") })
+                      }
+                      if (shown.isEmpty()) {
+                          Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                              Text(
+                                  if (accounts.isEmpty())
+                                      "No accounts yet.\nTap \"+ Add account\", open it, and sign in with your email and code."
+                                  else
+                                      "No accounts in this filter.",
+                                  textAlign = TextAlign.Center,
+                                  modifier = Modifier.padding(32.dp)
+                              )
+                          }
+                      } else {
+                          LazyColumn(
+                              Modifier.fillMaxSize(),
+                              state = listState,
+                              contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+                              verticalArrangement = Arrangement.spacedBy(8.dp)
+                          ) {
+                              items(shown, key = { it.id }, contentType = { 0 }) { a ->
+                                  AccountCard(
+                                      a = a,
+                                      now = now,
+                                      onOpen = { onOpen(a) },
+                                      onRename = { renaming = a },
+                                      onDelete = { deleting = a },
+                                      onSetStatus = { st -> onSetStatus(a, st) }
+                                  )
+                              }
+                          }
+                      }
+                  }
+              }
+
+              renaming?.let { acc ->
+                  var text by remember(acc.id) { mutableStateOf(acc.name) }
+                  AlertDialog(
+                      onDismissRequest = { renaming = null },
+                      title = { Text("Rename account") },
+                      text = { OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true) },
+                      confirmButton = {
+                          TextButton(onClick = {
+                              val t = text.trim()
+                              if (t.isNotEmpty()) onRename(acc, t)
+                              renaming = null
+                          }) { Text("Save") }
+                      },
+                      dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } }
+                  )
+              }
+
+              deleting?.let { acc ->
+                  AlertDialog(
+                      onDismissRequest = { deleting = null },
+                      title = { Text("Delete \"${acc.name}\"?") },
+                      text = { Text("This removes its saved login from this app only. Your Claude account itself is not affected.") },
+                      confirmButton = {
+                          TextButton(onClick = {
+                              onDelete(acc)
+                              deleting = null
+                          }) { Text("Delete") }
+                      },
+                      dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } }
+                  )
+              }
+          }
+
+          @Composable
+          fun AccountScreen(account: Account, startMode: Int, onRequestClose: () -> Unit, onChatUrl: (String) -> Unit) {
+              val ctx = LocalContext.current
+              val sessionHolder = remember(account.id) { mutableStateOf<GeckoSession?>(null) }
+              var showLink by remember { mutableStateOf(false) }
+              var progress by remember(account.id) { mutableStateOf(0) }
+              var status by remember(account.id) { mutableStateOf<String?>(null) }
+              var canBack by remember(account.id) { mutableStateOf(false) }
+              // The file picked with "Copy file", waiting for the Text / Base64 choice.
+              var picked by remember(account.id) { mutableStateOf<Uri?>(null) }
+              val tight = PaddingValues(horizontal = 8.dp)
+              var latest by remember { mutableStateOf<List<LatestFile>>(emptyList()) }
+              var haveAccess by remember { mutableStateOf(hasFileAccess(ctx)) }
+              var showList by remember { mutableStateOf(false) }
+              LaunchedEffect(Tick.n, status) {
+                  haveAccess = hasFileAccess(ctx)
+                  latest = if (haveAccess) withContext(Dispatchers.IO) { scanLatest() } else emptyList()
+              }
+              val stage: (LatestFile) -> Unit = { f -> stageFile(ctx, Uri.fromFile(f.file)) { status = it } }
+
+              val copyPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                  picked = uri
+              }
+
+              // A pending account opens its last chat; anything else opens a new chat.
+              val startUrl = remember(account.id) {
+                  val link = account.lastUrl.isNotEmpty() && isAllowedLink(account.lastUrl)
+                  when {
+                      startMode == 1 -> HOME_URL
+                      startMode == 2 && link -> account.lastUrl
+                      account.status == ST_PENDING && link -> account.lastUrl
+                      else -> HOME_URL
+                  }
+              }
+              val chatRe = remember { Regex("^https://(www\\.)?claude\\.(ai|com)/chat/[0-9A-Za-z-]+") }
+              val reportUrl: (String) -> Unit = { u -> chatRe.find(u)?.let { onChatUrl(it.value) } }
+
+              BackHandler {
+                  val s = sessionHolder.value
+                  if (canBack && s != null) s.goBack() else onRequestClose()
+              }
+
+              Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+                  Row(
+                      Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                  ) {
+                      TextButton(onClick = onRequestClose, contentPadding = tight) { Text("Back") }
+                      Text(
+                          account.name,
+                          Modifier.weight(1f),
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                          textAlign = TextAlign.Center,
+                          style = MaterialTheme.typography.titleSmall
+                      )
+                      TextButton(
+                          onClick = {
+                              try {
+                                  copyPicker.launch(arrayOf("*/*"))
+                              } catch (e: Throwable) {
+                                  status = "No file picker available: " + e.toString()
+                              }
+                          },
+                          contentPadding = tight
+                      ) { Text("Copy file") }
+                      TextButton(onClick = { status = null; sessionHolder.value?.loadUri(HOME_URL) }, contentPadding = tight) { Text("New chat") }
+                      TextButton(onClick = { showLink = true }, contentPadding = tight) { Text("Paste link") }
+                      TextButton(onClick = { status = null; sessionHolder.value?.reload() }, contentPadding = tight) { Text("Reload") }
+                  }
+                  Row(
+                      Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 2.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                  ) {
+                      if (Staged.uri != null) {
+                          Text(
+                              "Ready: " + Staged.name,
+                              Modifier.widthIn(max = 240.dp).padding(horizontal = 8.dp),
+                              maxLines = 1,
+                              overflow = TextOverflow.Ellipsis,
+                              style = MaterialTheme.typography.bodySmall
+                          )
+                          TextButton(onClick = { clearStaged(); status = "File cleared" }, contentPadding = tight) { Text("Clear") }
+                      } else if (!haveAccess) {
+                          TextButton(onClick = { requestFileAccess(ctx) }, contentPadding = tight) { Text("Allow file access for Attach latest") }
+                      } else {
+                          val dl = newestInDownloads(latest)
+                          val any = latest.firstOrNull()
+                          val t0 = System.currentTimeMillis()
+                          if (dl != null) {
+                              TextButton(onClick = { stage(dl) }, contentPadding = tight) {
+                                  Text(
+                                      "Download: " + dl.file.name + " (" + formatSpan(t0 - dl.time) + ")",
+                                      maxLines = 1,
+                                      overflow = TextOverflow.Ellipsis,
+                                      modifier = Modifier.widthIn(max = 200.dp)
+                                  )
+                              }
+                          }
+                          if (any != null && (dl == null || any.file.absolutePath != dl.file.absolutePath)) {
+                              TextButton(onClick = { stage(any) }, contentPadding = tight) {
+                                  Text(
+                                      "Newest: " + any.file.name + " (" + formatSpan(t0 - any.time) + ")",
+                                      maxLines = 1,
+                                      overflow = TextOverflow.Ellipsis,
+                                      modifier = Modifier.widthIn(max = 200.dp)
+                                  )
+                              }
+                          }
+                          if (latest.isNotEmpty()) {
+                              TextButton(onClick = { showList = true }, contentPadding = tight) { Text("More") }
+                          }
+                      }
+                  }
+
+                  if (progress in 1..99) {
+                      LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
+                  }
+                  status?.let {
+                      Text(
+                          it,
+                          Modifier.fillMaxWidth().clickable { status = null }.padding(horizontal = 12.dp, vertical = 4.dp),
+                          style = MaterialTheme.typography.bodySmall,
+                          color = MaterialTheme.colorScheme.onSurfaceVariant
+                      )
+                  }
+                  Box(Modifier.weight(1f).fillMaxWidth()) {
+                      GeckoAccount(
+                          account = account,
+                          startUrl = startUrl,
+                          sessionHolder = sessionHolder,
+                          modifier = Modifier.fillMaxSize(),
+                          setProgress = { progress = it },
+                          setStatus = { status = it },
+                          setCanBack = { canBack = it },
+                          setUrl = reportUrl
+                      )
+                  }
+              }
+
+              if (showLink) {
+                  LinkDialog(
+                      onDismiss = { showLink = false },
+                      onOpen = { url ->
+                          sessionHolder.value?.loadUri(url)
+                          showLink = false
+                      }
+                  )
+              }
+
+              if (showList) {
+                  AlertDialog(
+                      onDismissRequest = { showList = false },
+                      title = { Text("Newest files") },
+                      text = {
+                          Column(Modifier.verticalScroll(rememberScrollState())) {
+                              val t1 = System.currentTimeMillis()
+                              latest.take(8).forEach { f ->
+                                  Text(
+                                      f.file.name + "
+              " + (f.file.parentFile?.name ?: "") + " | " + formatSpan(t1 - f.time) + " ago",
+                                      Modifier.fillMaxWidth().clickable { showList = false; stage(f) }.padding(vertical = 8.dp),
+                                      style = MaterialTheme.typography.bodyMedium
+                                  )
+                              }
+                          }
+                      },
+                      confirmButton = { TextButton(onClick = { showList = false }) { Text("Close") } }
+                  )
+              }
+
+              picked?.let { uri ->
+                  val name = remember(uri) { displayName(ctx, uri) }
+                  fun copy(asBase64: Boolean) {
+                      picked = null
+                      copyFileToClipboard(ctx, uri, asBase64) { status = it }
+                  }
+                  AlertDialog(
+                      onDismissRequest = { picked = null },
+                      title = { Text("Copy to clipboard") },
+                      text = { Text(name) },
+                      confirmButton = {
+                          Row {
+                              TextButton(onClick = { copy(false) }) { Text("Text") }
+                              TextButton(onClick = { copy(true) }) { Text("Base64") }
+                          }
+                      },
+                      dismissButton = { TextButton(onClick = { picked = null }) { Text("Cancel") } }
+                  )
+              }
+          }
+
+          @Composable
+          fun LinkDialog(onDismiss: () -> Unit, onOpen: (String) -> Unit) {
+              val ctx = LocalContext.current
+              var text by remember { mutableStateOf("") }
+              var err by remember { mutableStateOf(false) }
+              AlertDialog(
+                  onDismissRequest = onDismiss,
+                  title = { Text("Open sign-in link") },
+                  text = {
+                      Column {
+                          Text("Paste the sign-in link from your email. It opens inside this account.")
+                          Spacer(Modifier.height(8.dp))
+                          OutlinedTextField(
+                              value = text,
+                              onValueChange = { text = it; err = false },
+                              maxLines = 4,
+                              isError = err,
+                              modifier = Modifier.fillMaxWidth()
+                          )
+                          if (err) {
+                              Text("Only https links from claude.ai can be opened here.", color = MaterialTheme.colorScheme.error)
+                          }
+                          TextButton(onClick = { text = readClipboard(ctx).trim(); err = false }) { Text("Paste from clipboard") }
+                      }
+                  },
+                  confirmButton = {
+                      TextButton(onClick = {
+                          val u = text.trim()
+                          if (isAllowedLink(u)) onOpen(u) else err = true
+                      }) { Text("Open") }
+                  },
+                  dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+              )
+          }
+
+          // Waits for the extension install callback before any session is created.
+          @Composable
+          fun GeckoAccount(
+              account: Account,
+              startUrl: String,
+              sessionHolder: MutableState<GeckoSession?>,
+              modifier: Modifier = Modifier,
+              setProgress: (Int) -> Unit,
+              setStatus: (String?) -> Unit,
+              setCanBack: (Boolean) -> Unit,
+              setUrl: (String) -> Unit
+          ) {
+              if (Engine.extState == 0) {
+                  Box(modifier.padding(16.dp)) { Text("Starting browser engine...") }
+              } else {
+                  GeckoAccountReady(
+                      account, startUrl, Engine.ext, Engine.extError,
+                      sessionHolder, modifier, setProgress, setStatus, setCanBack, setUrl
+                  )
+              }
+          }
+
+          @Composable
+          fun GeckoAccountReady(
+              account: Account,
+              startUrl: String,
+              ext: WebExtension?,
+              extError: String,
+              sessionHolder: MutableState<GeckoSession?>,
+              modifier: Modifier,
+              setProgress: (Int) -> Unit,
+              setStatus: (String?) -> Unit,
+              setCanBack: (Boolean) -> Unit,
+              setUrl: (String) -> Unit
+          ) {
+              val ctx = LocalContext.current
+              val setUrlNow = rememberUpdatedState(setUrl)
+              val pendingPrompt = remember { arrayOfNulls<GeckoSession.PromptDelegate.FilePrompt>(1) }
+              val pendingResult = remember { arrayOfNulls<GeckoResult<GeckoSession.PromptDelegate.PromptResponse>>(1) }
+              val portRef = remember { arrayOfNulls<WebExtension.Port>(1) }
+              LaunchedEffect(Staged.uri) {
+                  val p = portRef[0]
+                  if (p != null) {
+                      try {
+                          if (Staged.uri != null) p.postMessage(JSONObject().put("t", "staged").put("name", Staged.name))
+                          else p.postMessage(JSONObject().put("t", "clear"))
+                      } catch (e: Throwable) { }
+                  }
+              }
+
+              val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+                  val prompt = pendingPrompt[0]
+                  val result = pendingResult[0]
+                  pendingPrompt[0] = null
+                  pendingResult[0] = null
+                  if (prompt != null && result != null) {
+                      val uris = ArrayList<Uri>()
+                      if (res.resultCode == Activity.RESULT_OK) {
+                          val cd = res.data?.clipData
+                          if (cd != null) {
+                              for (k in 0 until cd.itemCount) {
+                                  cd.getItemAt(k).uri?.let { uris.add(it) }
+                              }
+                          } else {
+                              res.data?.data?.let { uris.add(it) }
+                          }
+                      }
+                      val appCtx = ctx.applicationContext
+                      val main = android.os.Handler(android.os.Looper.getMainLooper())
+                      Thread {
+                          // Copy each picked file into the app's own cache first, so the browser
+                          // engine never depends on the file manager's content:// permission.
+                          val copied = ArrayList<Uri>()
+                          for (u in uris) {
+                              copyToCache(appCtx, u)?.let { copied.add(it) }
+                          }
+                          main.post {
+                              try {
+                                  if (uris.isEmpty()) {
+                                      result.complete(prompt.dismiss())
+                                  } else {
+                                      val send = if (copied.isNotEmpty()) copied else uris
+                                      var done = false
+                                      if (send.size > 1) {
+                                          try {
+                                              result.complete(prompt.confirm(appCtx, send.toTypedArray()))
+                                              done = true
+                                          } catch (e: Throwable) { }
+                                      }
+                                      if (!done) {
+                                          try {
+                                              result.complete(prompt.confirm(appCtx, send[0]))
+                                          } catch (e: Throwable) {
+                                              // last resort: the original content:// uri
+                                              result.complete(prompt.confirm(appCtx, uris[0]))
+                                          }
+                                      }
+                                      if (copied.isEmpty()) setStatus("Could not copy the file; trying the direct link.")
+                                  }
+                              } catch (e: Throwable) {
+                                  setStatus("File could not be attached: " + e.toString())
+                                  try { result.complete(prompt.dismiss()) } catch (e2: Throwable) { }
+                              }
+                          }
+                      }.start()
+                  }
+              }
+
+              val built = remember(account.id) {
+                  try {
+                      val runtime = Engine.get(ctx)
+                      val settings = GeckoSessionSettings.Builder()
+                          .contextId(account.ctxId)
+                          .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
+                          .viewportMode(GeckoSessionSettings.VIEWPORT_MODE_MOBILE)
+                          .build()
+
+                      val s = GeckoSession(settings)
+
+                      s.progressDelegate = object : GeckoSession.ProgressDelegate {
+                          override fun onPageStart(session: GeckoSession, url: String) {
+                              setStatus(null)
+                          }
+
+                          override fun onProgressChange(session: GeckoSession, progress: Int) {
+                              setProgress(progress)
+                          }
+
+                          override fun onPageStop(session: GeckoSession, success: Boolean) {
+                              setProgress(100)
+                          }
+                      }
+
+                      s.navigationDelegate = object : GeckoSession.NavigationDelegate {
+                          override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
+                              setCanBack(canGoBack)
+                          }
+
+                          // Keep web pages inside this view; block anything that would leave the app.
+                          override fun onLoadRequest(
+                              session: GeckoSession,
+                              request: GeckoSession.NavigationDelegate.LoadRequest
+                          ): GeckoResult<AllowOrDeny>? {
+                              val scheme = try { Uri.parse(request.uri).scheme?.lowercase() } catch (e: Throwable) { null }
+                              val ok = scheme == null || scheme == "http" || scheme == "https" ||
+                                  scheme == "about" || scheme == "blob" || scheme == "data"
+                              return GeckoResult.fromValue(if (ok) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
+                          }
+
+                          // Links that want a new window open in this same view.
+                          override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
+                              session.loadUri(uri)
+                              return null
+                          }
+                      }
+
+                      s.contentDelegate = object : GeckoSession.ContentDelegate {
+                          override fun onCrash(session: GeckoSession) {
+                              setStatus("The page crashed (low memory?). Tap Back, then open the account again.")
+                          }
+
+                          // Downloads (Claude artifacts, exports...) are saved to the Downloads folder.
+                          override fun onExternalResponse(session: GeckoSession, response: org.mozilla.geckoview.WebResponse) {
+                              saveDownload(ctx.applicationContext, response, setStatus)
+                          }
+                      }
+
+                      // Chat link bridge: this session's own message delegate.
+                      if (ext != null) {
+                          s.webExtensionController.setMessageDelegate(
+                              ext,
+                              object : WebExtension.MessageDelegate {
+                                  override fun onConnect(port: WebExtension.Port) {
+                                      portRef[0] = port
+                                      try {
+                                          if (Staged.uri != null) port.postMessage(JSONObject().put("t", "staged").put("name", Staged.name))
+                                      } catch (e: Throwable) { }
+                                      port.setDelegate(object : WebExtension.PortDelegate {
+                                          override fun onPortMessage(message: Any, port: WebExtension.Port) {
+                                              val j = message as? JSONObject
+                                              if (j != null) {
+                                                  val t = j.optString("t")
+                                                  if (t == "loc") {
+                                                      // current page address, used to remember the last chat
+                                                      setUrlNow.value(j.optString("url"))
+                                                  }
+                                              }
+                                          }
+                                      })
+                                  }
+                              },
+                              "browser"
+                          )
+                      } else {
+                          setStatus("Chat link saving unavailable: " + extError)
+                      }
+
+                      // Your own file picker hooked into Gecko's file prompt.
+                      s.promptDelegate = object : GeckoSession.PromptDelegate {
+                          override fun onFilePrompt(
+                              session: GeckoSession,
+                              prompt: GeckoSession.PromptDelegate.FilePrompt
+                          ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+                              val staged = Staged.uri
+                              if (staged != null) {
+                                  clearStaged()
+                                  try { portRef[0]?.postMessage(JSONObject().put("t", "clear")) } catch (e: Throwable) { }
+                                  return try {
+                                      GeckoResult.fromValue(prompt.confirm(ctx.applicationContext, staged))
+                                  } catch (e: Throwable) {
+                                      GeckoResult.fromValue(prompt.dismiss())
+                                  }
+                              }
+                              try {
+                                  pendingResult[0]?.complete(pendingPrompt[0]?.dismiss())
+                              } catch (e: Throwable) { }
+                              val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                              pendingPrompt[0] = prompt
+                              pendingResult[0] = result
+                              try {
+                                  launcher.launch(pickerIntent(prompt.mimeTypes, true))
+                              } catch (e: Throwable) {
+                                  pendingPrompt[0] = null
+                                  pendingResult[0] = null
+                                  return GeckoResult.fromValue(prompt.dismiss())
+                              }
+                              return result
+                          }
+                      }
+
+                      s.open(runtime)
+                      s.loadUri(startUrl)
+                      Result.success(s)
+                  } catch (e: Throwable) {
+                      Result.failure<GeckoSession>(e)
+                  }
+              }
+              val session: GeckoSession? = built.getOrNull()
+              val error: Throwable? = built.exceptionOrNull()
+
+              DisposableEffect(session) {
+                  sessionHolder.value = session
+                  onDispose {
+                      sessionHolder.value = null
+                      try { session?.close() } catch (e: Throwable) { }
+                  }
+              }
+
+              if (session == null) {
+                  Box(modifier.padding(16.dp)) {
+                      Text("The browser engine could not start:\n" + (error?.toString() ?: "unknown error"))
+                  }
+                  return
+              }
+
+              AndroidView(
+                  modifier = modifier,
+                  factory = { c ->
+                      val gv = GeckoView(c)
+                      gv.setSession(session)
+                      gv
+                  },
+                  onRelease = { gv ->
+                      try { gv.releaseSession() } catch (e: Throwable) { }
+                  }
+              )
+          }
+          EOF_FILE
+          base64 -d > release.keystore <<'EOF_FILE'
+          MIIKHgIBAzCCCcgGCSqGSIb3DQEHAaCCCbkEggm1MIIJsTCCBagGCSqGSIb3DQEHAaCCBZkEggWVMIIFkTCCBY0GCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFCuzId3ND1AggE3IXyvf9ClKDbmCAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQTvYsqukXuKLRTlIZDF00FASCBNDDDF5yOqsuwLsLImOMC3h17f2gIoc7YNHTLJEQdSErPaHQvovj48F8S77NXLp1tvZxUV+g1LsuSGDTAbW0cK38qMhoXm91QKYIYfcRwgwXN7vFH6eQa92RgSjatwJ14XdIDse/enmaHEWbFpr4iKBq/jEsKZ7aY5l/TpsBYD/PgEbzHaCD0XHDE8TJ0A0jIofsmA8necbjdiAMHEhwaAFEfkxYQaf+AlrIWX68NqPQ29AHveu9xRu+3fOHLZgJd3yUmRkBDT3NqWSDqEUm1ge/5E2vz594SQ7hiyi/NMr1pe4XvsrrKNAIeU6WpiCrYDG4Occ7EnHNbfTvxMkEDLObBBTpcly2n0PUFfIMrQtzpEEo19beyj2a/z3ShP1g1vGldVnpDzdjIf0oeJXsoedW3Anu485duVGHJ0uM9ctOv/AlyhdFlVPjZSWqFmCC0aaM+WBfZkMsyFFSrqIbJq3q6LkxHADCaHVmyBmJMQ6//JGw0zuTY/N4b0CZ7a8LshTrfr+35QVG9BAuygilJ3jCFuI8feuGfcB/LZbYHkPPmY1UvmRSAAvG8zv6zXodgYCgjvh1mUJpiR7qQfb4EvQ1rRwxb/t35R/SacocjOSKYvDq/dj89iAnW+NXfgx5X4VCecyvShhoXHea3lh59irZZdx7f05qYIJHqhKgIIvOCDZYCV4eWSniekXujSbflwIU7d+w5ZMsuk9CWe3SeHQXlZyN2yiZCCYe5Yu+RA2Oro9cjpDpbhggtLRTJPnO1Vc4OBQQrBUCid2HVEiYTWFdyXy6DJ0PY4TOTJOZGSlLLOV7RLm8sJeVnKCJd6Eh4YPlMqSWaRnnWVchKtfl08BpA2ts/yGWruv1K6jSnbTGdJjwWzthehr1ABZEQ0pP8+r5mnngVKqSvenw5dmDdbcCCMF9qK2oK4RsaUBidLNZh7V80v7tpleobNzYtbMPUo5yc0GyxNi97KMSYggziqlmIDIYhBRueNDeP8vfkl5Qdyo2rN70aAQr2ZwUubA56DgfX42kXuA1otLDB7X9mtMFupt7KI+xll/97meN1I2QXy1VkndfaGprX4J/hsiNQeDC2musLsGSztjxHxudy4pJzeSxxCh90O6a8GullerBxIRihd9p2RhKfSU7pf1IjO91V9k2RTEHBf7hdgn+OO+aKWbIiZ9IbqfnPSjAjFtWFoyvjDpkI7RsXmZurONUz+rHN9TLGaAKEg6OYqjQWy0HiewnbCFqfSGoFYfdtX2+TioqG4O0GOkEgOyOwoJm2Ss1HcVk9Rt0z1/PlUJ1trmJvge1wAbBDB36OZLzCzR/j5H4AP+ms9PAHVERBK3ud2n9hb6xHQv07zlfIVKFg/xpJxKVmXgKMJlik4Qt2/1mBbxyMBCxv+80Uv1YbhcLUVku7DQA4eVOnlLL2asNDBuMh7ISanM6inKmrjuoe+iWWsLf/VokuGQedlPBZbZbr88ulbt1GF5mF/W5ZT9Ww/pUzhTWQSZHYumUyaDiQynKWZNHFx6LhXbVTOP9LKlsnPxA/xw4luH8rJv64g8KrmU5OCCQovQmawRBEHtG1j1wloDDrALgtrVOqBJmx9aL6SrkOvpqSGv9dQyFte2ZYw1+A4jwMkrcOWWSGNpcI76O6jE6MBUGCSqGSIb3DQEJFDEIHgYAawBlAHkwIQYJKoZIhvcNAQkVMRQEElRpbWUgMTc5NjAxMDkzODExNzCCBAEGCSqGSIb3DQEHBqCCA/IwggPuAgEAMIID5wYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBRs6VDzTjKJ0dz+q0262yZZEC3K1AICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEC8gWr391xvQSxSaX5gksP+AggNwRA01G6acFtryoAi+xQ+HfBN6OhvATceaksMxmxAEoCyQf7a02lTMvBPbIFBsv1LDPx4fx2WUaQOxixeE9IH8VQ5cMIVzVh/GrHp5Cv4BFPzczkrNdWL+f2jTyanvlXDJkEigvWuQl4q47ULZf3yazmACpSb/jlywsANJmu6a8SDUA9Le0gn6VmO7zvksMlzq7uiEDWYL192ALwz1r+64LsVTZzoUs6fty8H8fdU3C4OiFdiEOhVfXK9v7rumBwrm6P4eOHvXTcDrpgtSpK1QCdy6acs9jz1z9/zr28pyMZmxMWu6jNyd+7Lz9onB5mmH1Tkueox7QbtSu3MWnoBXclQSZ9TNhHFTW7Eqg3pqC91/1VtxJOev9we5XstneYawYVGKKtyYHxHjb1BFTFxMmYeDnnjON7zoiWHlw2kcbLJe++Cj4VLyMP7uZDu2FdZQvfAZDVg030Wzf0RfpmiuMd5zeVeS09LLhLHi3GLcSsjipMRYW2Cy4VrRHi8glfpYPetRgnJM3zXpfmcxjDAzH7P0omdBFakBaOXLyno4avv7bNbUW9fMqEEhZOhXswDmYtV+3zf/NTzTEg6jt7suwHE39kLIpfSp/ZiI5X0JlPmkc+g/1eYeEGwoNr1WiEnOTF6IaoUyCV1lTShM3MxdNqP5j4iw2VIzQcLWXEKTZ5TN/n678zl/QRRdJuaSUCrMRTxiIgJvBT9Y3mlQ9GGYUMpyRriSaciGMZ9ylpJkjOIDmyDYTYfHqs2EpaG6TvvXp4z42A7fCLp/rXnvaRaDvE/f4lNWNzZjbg9l0GmzbItZ+tKWNHE/EgeydOS9Xh2sZL0W6ViMqwrilMf6wOelKElD9o5vNyLe7R3Ud910RY86Ii+hCM9WoBnO+vbDaWt0mHKmTaXQySirx6sBLcmA2WDq2oRck3X5YlLwTh/D0T9DylsJALwDySdXVAd8qBeARk6KyLv74hJF5RFU2RmrX5faucV6ywfymeacN3pVlO3gNRSw6wF2Uv+zYdlU0k7NdvUO/18Ih2Y7nELWqmvCrfvSggsBqhjTGsKTsPLQqp4KvzZe5MWeovcJHhgR+5WbmfbSdd4g77GqLfLR3Dtg1F7D1SSCfxcoDUnx5jKE5A+IWIgrmikbla+wkZSjIAreG2mIjnI9ndQ3cvDdDCT3QzBNMDEwDQYJYIZIAWUDBAIBBQAEICNOnmseydVzuUxAuuOMY6zIEctW57EivU3LlxJtPK0MBBRBip5PwpGAv7mWXBniFBXlxXdaEgICJxA=
+          EOF_FILE
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      - name: Build release APK (GeckoView, newest first, older as fallback)
+        working-directory: ${{ runner.temp }}/proj
+        run: |
+          # pick <artifact> <max-major>  (0 = no limit): newest numeric version from Mozilla's Maven
+          pick() {
+            curl -fsSL "https://maven.mozilla.org/maven2/org/mozilla/geckoview/$1/maven-metadata.xml" \
+              | grep -oE '<version>[^<]+</version>' | sed -E 's#</?version>##g' \
+              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+              | awk -F. -v m="$2" 'm==0 || $1<=m' | sort -V | tail -1
+          }
+          OK=0
+          TRIED=" "
+          for ART in geckoview geckoview-omni; do
+            for MAX in 0 140 134; do
+              VER=$(pick "$ART" "$MAX" || true)
+              if [ -z "${VER:-}" ]; then continue; fi
+              case "$TRIED" in *" $ART:$VER "*) continue ;; esac
+              TRIED="$TRIED$ART:$VER "
+              echo "=== Trying $ART $VER ==="
+              if gradle --no-daemon --console=plain :app:assembleRelease -PgeckoArtifact="$ART" -PgeckoVersion="$VER"; then
+                echo "=== Built with $ART $VER ==="
+                echo "RESOLVED GECKOVIEW: $ART $VER"
+                echo "GeckoView resolved: \`$ART $VER\`" >> "$GITHUB_STEP_SUMMARY"
+                echo "$ART $VER" > "$RUNNER_TEMP/gecko_version.txt"
+                OK=1
+                break 2
+              fi
+            done
+          done
+          if [ "$OK" != "1" ]; then
+            echo "All GeckoView versions failed to build"
+            exit 1
+          fi
+
+      - name: GeckoView API check (diagnostic, prints the real method names)
+        if: always()
+        run: |
+          set +e
+          cat "$RUNNER_TEMP/gecko_version.txt" 2>/dev/null || echo "(no version recorded: build did not succeed)"
+          for AAR in $(find "$HOME/.gradle" -name 'geckoview*.aar' 2>/dev/null | head -3); do
+            echo "=== $AAR ==="
+            D=$(mktemp -d)
+            unzip -q -o "$AAR" classes.jar -d "$D" 2>/dev/null || continue
+            CP="$D/classes.jar"
+            echo "--- WebExtensionController (ensureBuiltIn / installBuiltIn)"
+            javap -cp "$CP" org.mozilla.geckoview.WebExtensionController | grep -E 'ensureBuiltIn|installBuiltIn'
+            echo "--- WebExtension.SessionController (setMessageDelegate)"
+            javap -cp "$CP" 'org.mozilla.geckoview.WebExtension$SessionController' | grep -E 'MessageDelegate'
+            echo "--- WebExtension.MessageDelegate"
+            javap -cp "$CP" 'org.mozilla.geckoview.WebExtension$MessageDelegate'
+            echo "--- WebExtension.Port"
+            javap -cp "$CP" 'org.mozilla.geckoview.WebExtension$Port'
+            echo "--- WebExtension.PortDelegate"
+            javap -cp "$CP" 'org.mozilla.geckoview.WebExtension$PortDelegate'
+            echo "--- GeckoSessionSettings (user agent / viewport)"
+            javap -cp "$CP" org.mozilla.geckoview.GeckoSessionSettings | grep -iE 'UserAgentMode|ViewportMode|USER_AGENT_MODE|VIEWPORT_MODE'
+            echo "--- GeckoView backend"
+            javap -cp "$CP" org.mozilla.geckoview.GeckoView | grep -iE 'backend'
+          done
+          exit 0
+
+      - name: Verify signature
+        run: |
+          APK="$RUNNER_TEMP/proj/app/build/outputs/apk/release/app-release.apk"
+          ls -l "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | head -5
+          mkdir -p dist
+          cp "$APK" dist/ClaudeProfiles.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClaudeProfiles-apk
+          path: dist/ClaudeProfiles.apk
+
+      - name: Publish release (direct .apk download)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Claude Profiles build ${{ github.run_number }}
+          files: dist/ClaudeProfiles.apk
