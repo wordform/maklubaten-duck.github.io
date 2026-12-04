@@ -1,0 +1,2808 @@
+name: Build Claude Automator APK
+
+# v2.1: the "Mark <account>" dialog is now answered by a BACKGROUND WATCHER that runs for the whole
+#        automation (checks every ~0.35s), so it is handled no matter when the Profiles app shows it.
+#        It ticks "Pending file / message" by its exact label (never "Downloaded file"), waits until
+#        "Save and leave" is enabled, presses it, and repeats until the dialog is really gone.
+#        Remaining "give up" paths (mark-fresh card lookup / errors) now retry forever as well.
+# v2.0: status dialog always selects "Pending" (first checkbox) + Save and close;
+#        email-field tap uses strict guard to never hit wrong buttons;
+#        all waits are infinite (no timeouts that kill the process).
+# v1.9: email/name typing rewritten (IME typing on Android 13+, SET_TEXT, paste, verbose logs)
+# v1.8: updated for Claude Profiles v4.4
+#   - Handles the mandatory "Mark <account>" dialog (picks "Pending file / message", Save and leave)
+#   - Leaves the account with the app's own Back button instead of killing the app, then sets it back to FRESH
+#     through the card's three-dot menu ("Mark fresh")
+#   - Taps the "All" filter chip so the target account is never hidden by a Fresh/Pending/Used filter
+#   - Finds the account card even when its text is merged with the status pill / info lines
+#   - Scrolls the real account list (the filter chip row is horizontally scrollable and used to be picked by mistake)
+#   - Scans down, then back up, because the list scroll position is now remembered
+#   - Recovers if Claude Profiles was killed in the background while Gmail was open
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Write app source
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/proj"
+          cd "$RUNNER_TEMP/proj"
+
+          cat > 'settings.gradle.kts' <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ClaudeAutomator"
+          include(":app")
+          EOF_FILE
+
+          cat > 'build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          EOF_FILE
+
+          cat > 'gradle.properties' <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          EOF_FILE
+
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.personal.claudeautomator"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.personal.claudeautomator"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 12
+                  versionName = "2.1"
+              }
+
+              signingConfigs {
+                  create("release") {
+                      storeFile = rootProject.file("release.keystore")
+                      storePassword = "claudeautomator"
+                      keyAlias = "key"
+                      keyPassword = "claudeautomator"
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      isShrinkResources = false
+                      signingConfig = signingConfigs.getByName("release")
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+              lint {
+                  checkReleaseBuilds = false
+                  abortOnError = false
+              }
+          }
+
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.3")
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+          }
+          EOF_FILE
+
+          mkdir -p 'app/src/main/res/xml'
+          mkdir -p 'app/src/main/res/values'
+          mkdir -p 'app/src/main/res/mipmap-anydpi-v26'
+          mkdir -p 'app/src/main/res/drawable'
+          mkdir -p 'app/src/main/java/com/personal/claudeautomator'
+
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+              <queries>
+                  <package android:name="com.duckduckgo.mobile.android" />
+                  <package android:name="com.personal.claudeprofiles" />
+                  <package android:name="com.google.android.gm" />
+                  <package android:name="com.android.google.gm" />
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="Claude Automator"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.App">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".AutomationService"
+                      android:exported="true"
+                      android:label="Claude Automator Service"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_FILE
+
+          cat > 'app/src/main/res/xml/accessibility_service_config.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeAllMask"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault|flagIncludeNotImportantViews|flagReportViewIds|flagRetrieveInteractiveWindows|flagInputMethodEditor"
+              android:canPerformGestures="true"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/service_description"
+              android:notificationTimeout="100" />
+          EOF_FILE
+
+          cat > 'app/src/main/res/values/strings.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="service_description">Automates DuckDuckGo address generation, Gmail link copying, and Claude Profiles signup.</string>
+          </resources>
+          EOF_FILE
+
+          cat > 'app/src/main/res/values/themes.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.App" parent="android:Theme.Material.Light.NoActionBar" />
+          </resources>
+          EOF_FILE
+
+          cat > 'app/src/main/res/values/colors.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#1E293B</color>
+          </resources>
+          EOF_FILE
+
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF_FILE
+
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF_FILE
+
+          cat > 'app/src/main/res/drawable/ic_launcher_foreground.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#38BDF8"
+                  android:pathData="M54,28 L76,40 L76,68 L54,80 L32,68 L32,40 Z" />
+              <path
+                  android:fillColor="#0F172A"
+                  android:pathData="M54,42 L64,54 L54,66 L44,54 Z" />
+          </vector>
+          EOF_FILE
+
+          cat > 'app/src/main/java/com/personal/claudeautomator/AutomationState.kt' <<'EOF_FILE'
+          package com.personal.claudeautomator
+
+          import android.content.Context
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.flow.StateFlow
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          data class AutomationConfig(
+              val startAccount: Int = 27,
+              val accountCount: Int = 1,
+              val duckPackage: String = "com.duckduckgo.mobile.android",
+              val claudePackage: String = "com.personal.claudeprofiles",
+              val gmailPackage: String = "com.google.android.gm"
+          )
+
+          object AutomationState {
+              private const val PREFS = "automator_prefs"
+              private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+              private val _serviceConnected = MutableStateFlow(false)
+              val serviceConnected: StateFlow<Boolean> = _serviceConnected
+
+              private val _isRunning = MutableStateFlow(false)
+              val isRunning: StateFlow<Boolean> = _isRunning
+
+              private val _status = MutableStateFlow("Idle")
+              val status: StateFlow<String> = _status
+
+              private val _logs = MutableStateFlow<List<String>>(emptyList())
+              val logs: StateFlow<List<String>> = _logs
+
+              private val _nextAccount = MutableStateFlow(27)
+              val nextAccount: StateFlow<Int> = _nextAccount
+
+              var serviceInstance: AutomationService? = null
+
+              fun setServiceConnected(connected: Boolean) {
+                  _serviceConnected.value = connected
+              }
+
+              fun setRunning(running: Boolean) {
+                  _isRunning.value = running
+              }
+
+              fun updateStatus(msg: String) {
+                  _status.value = msg
+                  log(msg)
+              }
+
+              fun log(msg: String) {
+                  val line = "[${timeFmt.format(Date())}] $msg"
+                  _logs.value = (_logs.value + line).takeLast(150)
+              }
+
+              fun clearLogs() {
+                  _logs.value = emptyList()
+              }
+
+              fun detectGmailPackage(ctx: Context): String {
+                  val pm = ctx.packageManager
+                  val candidates = listOf("com.android.google.gm", "com.google.android.gm")
+                  for (pkg in candidates) {
+                      if (pm.getLaunchIntentForPackage(pkg) != null) return pkg
+                  }
+                  return "com.google.android.gm"
+              }
+
+              fun loadConfig(ctx: Context): AutomationConfig {
+                  val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  val start = sp.getInt("start_account", 27)
+                  _nextAccount.value = start
+                  return AutomationConfig(
+                      startAccount = start,
+                      accountCount = sp.getInt("account_count", 1),
+                      duckPackage = sp.getString("duck_pkg", "com.duckduckgo.mobile.android") ?: "com.duckduckgo.mobile.android",
+                      claudePackage = sp.getString("claude_pkg", "com.personal.claudeprofiles") ?: "com.personal.claudeprofiles",
+                      gmailPackage = sp.getString("gmail_pkg", null) ?: detectGmailPackage(ctx)
+                  )
+              }
+
+              fun saveConfig(ctx: Context, cfg: AutomationConfig) {
+                  _nextAccount.value = cfg.startAccount
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putInt("start_account", cfg.startAccount)
+                      .putInt("account_count", cfg.accountCount)
+                      .putString("duck_pkg", cfg.duckPackage)
+                      .putString("claude_pkg", cfg.claudePackage)
+                      .putString("gmail_pkg", cfg.gmailPackage)
+                      .apply()
+              }
+
+              fun saveNextAccount(ctx: Context, acct: Int) {
+                  _nextAccount.value = acct
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putInt("start_account", acct)
+                      .apply()
+              }
+          }
+          EOF_FILE
+
+          cat > 'app/src/main/java/com/personal/claudeautomator/AutomationService.kt' <<'EOF_FILE'
+          package com.personal.claudeautomator
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.graphics.Rect
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.view.accessibility.AccessibilityWindowInfo
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlinx.coroutines.CancellationException
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.suspendCancellableCoroutine
+          import kotlinx.coroutines.sync.Mutex
+          import kotlinx.coroutines.sync.withLock
+          import kotlin.coroutines.resume
+          import kotlin.math.abs
+
+          class AutomationService : AccessibilityService() {
+
+              companion object {
+                  private const val DUCK_AUTOFILL_URL = "https://duckduckgo.com/email/settings/autofill"
+              }
+
+              private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+              private var job: Job? = null
+
+              private var windowManager: WindowManager? = null
+              private var overlayView: LinearLayout? = null
+              private var overlayStatusText: TextView? = null
+
+              private val duckRegex = Regex("""\b([a-zA-Z0-9]+-[a-zA-Z0-9]+-[a-zA-Z0-9]+)@duck\.com\b""")
+              private val ignoredDuckEmails = mutableSetOf("maklubaten@duck.com")
+
+              private var termsBlindTapped = false
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  AutomationState.serviceInstance = this
+                  AutomationState.setServiceConnected(true)
+                  AutomationState.log("Accessibility service connected (v2.1)")
+                  setupOverlay()
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  // Polled explicitly at planned steps.
+              }
+
+              override fun onInterrupt() {
+                  stopAutomation("Interrupted by system")
+              }
+
+              override fun onDestroy() {
+                  stopAutomation("Service destroyed")
+                  removeOverlay()
+                  AutomationState.serviceInstance = null
+                  AutomationState.setServiceConnected(false)
+                  scope.cancel()
+                  super.onDestroy()
+              }
+
+              private fun setupOverlay() {
+                  try {
+                      val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                      windowManager = wm
+
+                      val container = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          setBackgroundColor(Color.argb(220, 15, 23, 42))
+                          setPadding(24, 14, 18, 14)
+                      }
+
+                      val tv = TextView(this).apply {
+                          text = "Automator v2.1"
+                          setTextColor(Color.WHITE)
+                          textSize = 12f
+                          maxLines = 2
+                          setPadding(0, 0, 16, 0)
+                      }
+
+                      val stopBtn = Button(this).apply {
+                          text = "STOP"
+                          textSize = 11f
+                          setTextColor(Color.WHITE)
+                          setBackgroundColor(Color.rgb(220, 38, 38))
+                          setPadding(18, 6, 18, 6)
+                          setOnClickListener {
+                              stopAutomation("Stopped by user")
+                          }
+                      }
+
+                      container.addView(tv)
+                      container.addView(stopBtn)
+                      container.visibility = android.view.View.GONE
+
+                      val params = WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                          PixelFormat.TRANSLUCENT
+                      ).apply {
+                          gravity = Gravity.TOP or Gravity.END
+                          x = 16
+                          y = 90
+                      }
+
+                      wm.addView(container, params)
+                      overlayView = container
+                      overlayStatusText = tv
+                  } catch (e: Throwable) {
+                      AutomationState.log("Overlay init skipped: ${e.message}")
+                  }
+              }
+
+              private fun removeOverlay() {
+                  try {
+                      overlayView?.let { windowManager?.removeView(it) }
+                  } catch (_: Throwable) {
+                  }
+                  overlayView = null
+              }
+
+              private fun setOverlayText(msg: String, visible: Boolean = true) {
+                  overlayView?.visibility = if (visible) android.view.View.VISIBLE else android.view.View.GONE
+                  overlayStatusText?.text = msg
+              }
+
+              fun startAutomation(config: AutomationConfig) {
+                  if (job?.isActive == true) return
+                  AutomationState.saveConfig(this, config)
+                  AutomationState.setRunning(true)
+                  setOverlayText("Starting...", true)
+
+                  job = scope.launch {
+                      // Runs for the whole automation: answers the "Mark <account>" dialog whenever it appears.
+                      val watcher = launch { runMarkDialogWatcher() }
+                      try {
+                          for (i in 0 until config.accountCount) {
+                              val acctNum = config.startAccount + i
+                              runSingleAccount(acctNum, config)
+                              AutomationState.saveNextAccount(this@AutomationService, acctNum + 1)
+                              delay(1500)
+                          }
+                          setStatus("All ${config.accountCount} account(s) finished!")
+                      } catch (_: CancellationException) {
+                          AutomationState.updateStatus("Automation stopped")
+                      } catch (e: Throwable) {
+                          AutomationState.updateStatus("Error: ${e.message ?: e::class.java.simpleName}")
+                      } finally {
+                          watcher.cancel()
+                          AutomationState.setRunning(false)
+                          setOverlayText("Done", false)
+                      }
+                  }
+              }
+
+              fun stopAutomation(reason: String = "Stopped") {
+                  job?.cancel()
+                  job = null
+                  AutomationState.setRunning(false)
+                  AutomationState.updateStatus(reason)
+                  setOverlayText(reason, false)
+              }
+
+              private fun setStatus(msg: String) {
+                  AutomationState.updateStatus(msg)
+                  setOverlayText(msg, true)
+              }
+
+              private suspend fun runSingleAccount(acctNum: Int, cfg: AutomationConfig) {
+                  setStatus("Acct $acctNum: Fresh DuckDuckGo")
+                  val (email, name) = stepDuckDuckGo(cfg.duckPackage)
+                  setStatus("Acct $acctNum: $email")
+
+                  setStatus("Acct $acctNum: Opening Account $acctNum")
+                  stepClaudeEnterEmail(cfg.claudePackage, acctNum, email)
+
+                  setStatus("Acct $acctNum: Checking Gmail")
+                  stepGmailCopyMagicLink(cfg.gmailPackage, email)
+
+                  setStatus("Acct $acctNum: Finishing Account $acctNum")
+                  stepClaudeFinishSignup(cfg.claudePackage, name, acctNum)
+
+                  setStatus("Acct $acctNum: Completed!")
+              }
+
+              // ------------------------------------------------------------------
+              // TEXT ENTRY (v2.0)
+              // Strategy order for every field, each one verified before moving on:
+              //   A) real typing through the accessibility IME connection (Android 13+)
+              //   B) ACTION_SET_TEXT
+              //   C) clipboard + ACTION_PASTE
+              // A field that cannot report its own text (GeckoView inputs often can't)
+              // is verified by looking for the typed text anywhere on screen.
+              // Every attempt is written to the Logs panel.
+              // ------------------------------------------------------------------
+              private val placeholderTexts = listOf("Enter your email", "Enter your name", "Email", "Name")
+
+              private fun fieldText(n: AccessibilityNodeInfo?): String {
+                  if (n == null) return ""
+                  try {
+                      n.refresh()
+                  } catch (_: Throwable) {
+                  }
+                  if (n.isShowingHintText) return ""
+                  val t = n.text?.toString() ?: ""
+                  val hint = n.hintText?.toString() ?: ""
+                  if (t.isEmpty() || t == hint) return ""
+                  if (placeholderTexts.any { t.trim().equals(it, ignoreCase = true) }) return ""
+                  return t
+              }
+
+              private fun setTextOnce(node: AccessibilityNodeInfo, value: String): Boolean {
+                  val args = Bundle().apply {
+                      putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+                  }
+                  return try {
+                      node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                  } catch (_: Throwable) {
+                      false
+                  }
+              }
+
+              /** Clears with SET_TEXT "" only (no selection actions). */
+              private suspend fun clearField(input: AccessibilityNodeInfo) {
+                  repeat(2) {
+                      setTextOnce(input, "")
+                      delay(300)
+                      if (fieldText(input).isEmpty()) return
+                  }
+              }
+
+              private suspend fun waitForFieldText(
+                  input: AccessibilityNodeInfo,
+                  value: String,
+                  timeoutMs: Long,
+                  lenient: Boolean
+              ): String {
+                  val end = System.currentTimeMillis() + timeoutMs
+                  var cur = ""
+                  while (System.currentTimeMillis() < end) {
+                      cur = fieldText(input).trim()
+                      if (cur.equals(value, ignoreCase = true)) return cur
+                      if (lenient && cur.contains(value, ignoreCase = true) && cur.length < value.length * 2) return cur
+                      delay(200)
+                  }
+                  return cur
+              }
+
+              private suspend fun waitForImeConnection(timeoutMs: Long): Boolean {
+                  if (Build.VERSION.SDK_INT < 33) return false
+                  val end = System.currentTimeMillis() + timeoutMs
+                  while (System.currentTimeMillis() < end) {
+                      val ok = try {
+                          inputMethod?.currentInputConnection != null
+                      } catch (_: Throwable) {
+                          false
+                      }
+                      if (ok) return true
+                      delay(250)
+                  }
+                  return false
+              }
+
+              /** Types into the focused editor through the accessibility IME connection (Android 13+). */
+              private fun imeCommit(value: String): Boolean {
+                  if (Build.VERSION.SDK_INT < 33) return false
+                  return try {
+                      val ic = inputMethod?.currentInputConnection ?: return false
+                      ic.deleteSurroundingText(300, 300)
+                      ic.commitText(value, 1, null)
+                      true
+                  } catch (e: Throwable) {
+                      AutomationState.log("IME typing failed: ${e.message}")
+                      false
+                  }
+              }
+
+              private suspend fun writeTextExactly(
+                  fallback: AccessibilityNodeInfo,
+                  value: String,
+                  lenient: Boolean = false
+              ): Boolean {
+                  val prefix = (if (value.contains("@")) value.substringBefore("@") else value).take(24)
+                  var reportedOk = false
+
+                  suspend fun confirmed(input: AccessibilityNodeInfo): Boolean {
+                      val cur = waitForFieldText(input, value, 1800, lenient)
+                      if (cur.equals(value, ignoreCase = true) ||
+                          (lenient && cur.contains(value, ignoreCase = true) && cur.length < value.length * 2)
+                      ) {
+                          return true
+                      }
+                      // The field may not report its own text: look for the typed text anywhere on screen.
+                      return cur.isEmpty() && isTextVisibleOnScreen(prefix)
+                  }
+
+                  repeat(3) { attempt ->
+                      val input = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: fallback
+                      AutomationState.log(
+                          "Type attempt ${attempt + 1}: class=${input.className} editable=${input.isEditable} " +
+                              "focused=${input.isFocused} text='${fieldText(input).take(30)}' sdk=${Build.VERSION.SDK_INT}"
+                      )
+
+                      // A) real typing through the IME connection
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          var haveIme = waitForImeConnection(1500)
+                          if (!haveIme) {
+                              // keyboard is not attached to the field yet: tap the field once to open it
+                              val r = boundsOf(input)
+                              if (!r.isEmpty) safeTap(r.centerX().toFloat(), r.centerY().toFloat())
+                              haveIme = waitForImeConnection(2500)
+                          }
+                          if (haveIme && imeCommit(value)) {
+                              reportedOk = true
+                              if (confirmed(input)) {
+                                  AutomationState.log("Typed through IME connection")
+                                  return true
+                              }
+                              AutomationState.log("IME text could not be confirmed")
+                          } else if (!haveIme) {
+                              AutomationState.log("No IME input connection (enable 'Allow restricted settings' / re-enable the service)")
+                          }
+                      }
+
+                      // B) ACTION_SET_TEXT
+                      clearField(input)
+                      if (setTextOnce(input, value)) {
+                          reportedOk = true
+                          if (confirmed(input)) {
+                              AutomationState.log("Typed through SET_TEXT")
+                              return true
+                          }
+                          AutomationState.log("SET_TEXT text could not be confirmed (field now: '${fieldText(input).take(40)}')")
+                      } else {
+                          AutomationState.log("SET_TEXT refused by the field")
+                      }
+
+                      // C) clipboard + paste
+                      clearField(input)
+                      copyToClipboard(value)
+                      delay(200)
+                      if (input.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                          reportedOk = true
+                          if (confirmed(input)) {
+                              AutomationState.log("Typed through PASTE")
+                              return true
+                          }
+                          AutomationState.log("PASTE text could not be confirmed")
+                      } else {
+                          AutomationState.log("PASTE refused by the field")
+                      }
+                  }
+
+                  // Last resort: a method reported success but the field never exposes its text.
+                  val finalInput = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: fallback
+                  if (reportedOk && fieldText(finalInput).isEmpty()) {
+                      AutomationState.log("Field text is unreadable; continuing and trusting the typing")
+                      return true
+                  }
+                  return false
+              }
+
+              // ------------------------------------------------------------------
+              // STEP 1: DuckDuckGo - Close if open, launch fresh. If an input field
+              //         is active, type the autofill URL + Enter. Otherwise assume
+              //         the autofill page is already open. Then click Generate and
+              //         copy the NEW address.
+              // ------------------------------------------------------------------
+              private suspend fun stepDuckDuckGo(duckPkg: String): Pair<String, String> {
+                  AutomationState.log("Closing DuckDuckGo first if open...")
+                  launchApp(duckPkg)
+                  delay(1400)
+                  closeCurrentAppFromRecents()
+                  delay(900)
+
+                  AutomationState.log("Opening DuckDuckGo fresh...")
+                  launchApp(duckPkg)
+                  delay(2800)
+
+                  var genBtn = findBestNode { n ->
+                      val r = boundsOf(n)
+                      isSafeButtonOrTextNode(n, r) &&
+                          nodeTextMatchesContains(n, "Generate Private Duck Address")
+                  }
+
+                  if (genBtn == null) {
+                      val active = waitForActiveInput(3_000)
+                      if (active != null) {
+                          AutomationState.log("Input field active: typing autofill URL")
+                          if (!writeTextExactly(active, DUCK_AUTOFILL_URL, lenient = true)) {
+                              AutomationState.log("Could not verify autofill URL in field; pressing Enter anyway")
+                          }
+                          pressKeyboardEnter(focusedInput() ?: active)
+                          delay(3500)
+                      } else {
+                          AutomationState.log("No active input: assuming autofill page is already open")
+                      }
+
+                      genBtn = waitForBestNode(15_000) { n ->
+                          isSafeButtonOrTextNode(n, boundsOf(n)) &&
+                              nodeTextMatchesContains(n, "Generate Private Duck Address")
+                      }
+
+                      // last resort only
+                      if (genBtn == null) {
+                          AutomationState.log("Generate button not found; trying VIEW intent")
+                          launchUrlInApp(duckPkg, DUCK_AUTOFILL_URL)
+                          delay(4500)
+                          genBtn = waitForBestNode(12_000) { n ->
+                              isSafeButtonOrTextNode(n, boundsOf(n)) &&
+                                  nodeTextMatchesContains(n, "Generate Private Duck Address")
+                          }
+                      }
+                  }
+
+                  // Infinite wait for the Generate button.
+                  if (genBtn == null) {
+                      AutomationState.log("Generate Private Duck Address button not found; waiting infinitely...")
+                      while (genBtn == null) {
+                          delay(800)
+                          genBtn = findBestNode { n ->
+                              isSafeButtonOrTextNode(n, boundsOf(n)) &&
+                                  nodeTextMatchesContains(n, "Generate Private Duck Address")
+                          }
+                      }
+                  }
+
+                  // Give any pre-existing address on the page time to render so it gets ignored
+                  delay(2500)
+
+                  val existingBeforeClick = findAllDuckAddresses()
+                  existingBeforeClick.forEach {
+                      ignoredDuckEmails.add(it.lowercase())
+                      AutomationState.log("Ignoring pre-existing Duck address: $it")
+                  }
+
+                  val freshGenBtn = findBestNode { n ->
+                      val r = boundsOf(n)
+                      isSafeButtonOrTextNode(n, r) &&
+                          nodeTextMatchesContains(n, "Generate Private Duck Address")
+                  } ?: genBtn
+
+                  AutomationState.log("Clicking 'Generate Private Duck Address'...")
+                  clickOrTapNode(freshGenBtn)
+
+                  delay(2000)
+
+                  var generatedEmail: String? = null
+                  val deadline = System.currentTimeMillis() + 14_000
+                  while (System.currentTimeMillis() < deadline) {
+                      val candidates = findAllDuckAddresses()
+                      val fresh = candidates.firstOrNull { !ignoredDuckEmails.contains(it.lowercase()) }
+                      if (fresh != null) {
+                          generatedEmail = fresh
+                          break
+                      }
+                      delay(400)
+                  }
+
+                  // If not found in first window, keep retrying Generate click infinitely.
+                  while (generatedEmail == null) {
+                      AutomationState.log("Duck address not found yet; re-clicking Generate...")
+                      val retryGenBtn = findBestNode { n ->
+                          isSafeButtonOrTextNode(n, boundsOf(n)) &&
+                              nodeTextMatchesContains(n, "Generate Private Duck Address")
+                      }
+                      if (retryGenBtn != null) {
+                          clickOrTapNode(retryGenBtn)
+                          delay(2000)
+                          val retryDeadline = System.currentTimeMillis() + 10_000
+                          while (System.currentTimeMillis() < retryDeadline) {
+                              val candidates = findAllDuckAddresses()
+                              val fresh = candidates.firstOrNull { !ignoredDuckEmails.contains(it.lowercase()) }
+                              if (fresh != null) { generatedEmail = fresh; break }
+                              delay(400)
+                          }
+                      } else {
+                          delay(1000)
+                      }
+                  }
+                  val email = generatedEmail!!
+
+                  ignoredDuckEmails.add(email.lowercase())
+                  val name = email.substringBefore("@")
+                  copyToClipboard(email)
+                  AutomationState.log("Copied NEW Duck address: $email")
+                  delay(600)
+
+                  closeCurrentAppFromRecents()
+                  return email to name
+              }
+
+              private fun focusedInput(): AccessibilityNodeInfo? {
+                  val f = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                  return if (f != null && f.isEditable) f else null
+              }
+
+              private suspend fun waitForActiveInput(timeoutMs: Long): AccessibilityNodeInfo? {
+                  val end = System.currentTimeMillis() + timeoutMs
+                  while (System.currentTimeMillis() < end) {
+                      focusedInput()?.let { return it }
+                      if (isKeyboardOpen()) findDuckUrlBarNode()?.let { return it }
+                      delay(300)
+                  }
+                  return null
+              }
+
+              private fun findDuckUrlBarNode(): AccessibilityNodeInfo? {
+                  val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                  if (focused != null && focused.isVisibleToUser) {
+                      val r = boundsOf(focused)
+                      val (w, h) = screenSize()
+                      if (isReasonableControlRect(r, w, h)) return focused
+                  }
+                  val (screenW, screenH) = screenSize()
+                  return findBestNode { n ->
+                      if (!n.isVisibleToUser) return@findBestNode false
+                      val r = boundsOf(n)
+                      if (!isReasonableControlRect(r, screenW, screenH)) return@findBestNode false
+                      val cls = n.className?.toString() ?: ""
+                      val viewId = n.viewIdResourceName ?: ""
+                      val txt = combinedNodeText(n)
+                      (cls.contains("EditText", ignoreCase = true) && (n.isEditable || r.top < screenH * 0.45f)) ||
+                          viewId.contains("omnibar", ignoreCase = true) ||
+                          txt.contains("Search or type URL", ignoreCase = true) ||
+                          txt.contains("Search or enter address", ignoreCase = true)
+                  }
+              }
+
+              /** Presses Go / Enter / Search on the keyboard after text has been entered. */
+              private suspend fun pressKeyboardEnter(node: AccessibilityNodeInfo?) {
+                  // a) tap a visible Go/Search/Enter/Done key on the keyboard
+                  val key = findImeSubmitNode()
+                  if (key != null) {
+                      val r = boundsOf(key)
+                      tap(r.centerX().toFloat(), r.centerY().toFloat())
+                      AutomationState.log("Tapped keyboard Go/Enter key")
+                      return
+                  }
+                  // b) native IME Enter action (Android 11+)
+                  if (node != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      try {
+                          if (node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                              AutomationState.log("IME Enter sent")
+                              return
+                          }
+                      } catch (_: Throwable) {
+                      }
+                  }
+                  // c) tap the bottom-right key of the keyboard window
+                  val ime = try {
+                      windows?.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                  } catch (_: Throwable) {
+                      null
+                  }
+                  if (ime != null) {
+                      val r = Rect()
+                      ime.getBoundsInScreen(r)
+                      if (!r.isEmpty) {
+                          tap(r.right - r.width() * 0.07f, r.bottom - r.height() * 0.10f)
+                          AutomationState.log("Tapped bottom-right keyboard key")
+                      }
+                  }
+              }
+
+              private fun findImeSubmitNode(): AccessibilityNodeInfo? {
+                  try {
+                      val imeRoot = windows?.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }?.root
+                          ?: return null
+                      val matches = ArrayList<AccessibilityNodeInfo>()
+                      fun walk(n: AccessibilityNodeInfo) {
+                          val t = combinedNodeText(n).trim()
+                          if (n.isVisibleToUser && (
+                                  t.equals("Go", ignoreCase = true) ||
+                                      t.equals("Search", ignoreCase = true) ||
+                                      t.equals("Enter", ignoreCase = true) ||
+                                      t.equals("Done", ignoreCase = true)
+                                  )
+                          ) {
+                              matches.add(n)
+                          }
+                          for (i in 0 until n.childCount) {
+                              n.getChild(i)?.let { walk(it) }
+                          }
+                      }
+                      walk(imeRoot)
+                      return matches.firstOrNull()
+                  } catch (_: Throwable) {
+                      return null
+                  }
+              }
+
+              private fun findAllDuckAddresses(): List<String> {
+                  val found = LinkedHashSet<String>()
+                  for (n in allNodes()) {
+                      if (!n.isVisibleToUser) continue
+                      val texts = listOfNotNull(n.text?.toString(), n.contentDescription?.toString())
+                      for (t in texts) {
+                          duckRegex.findAll(t).forEach { m ->
+                              val full = m.value
+                              if (!full.equals("maklubaten@duck.com", ignoreCase = true)) {
+                                  found.add(full)
+                              }
+                          }
+                      }
+                  }
+                  return found.toList()
+              }
+
+              // ------------------------------------------------------------------
+              // CLAUDE PROFILES v4.4 HELPERS
+              //  - mark dialog ("Mark <account>") that appears whenever an account is left
+              //  - filter chips (All / Fresh / Pending / Used)
+              //  - account cards (name + status pill + info lines, three-dot menu)
+              // ------------------------------------------------------------------
+
+              /** The app's own "Back" button (top-left). Ignores any "Back" inside the web page. */
+              private fun findAppBackButton(): AccessibilityNodeInfo? {
+                  val (screenW, screenH) = screenSize()
+                  return findBestNode { n ->
+                      if (!n.isVisibleToUser) return@findBestNode false
+                      val r = boundsOf(n)
+                      isReasonableControlRect(r, screenW, screenH) &&
+                          r.top < screenH * 0.22f &&
+                          r.left < screenW * 0.30f &&
+                          nodeTextMatchesExact(n, "Back")
+                  }
+              }
+
+              // ------------------------------------------------------------------
+              // MARK DIALOG ("Mark \"Account N\"")  -  exact layout of Claude Profiles v4.4:
+              //   title   : Mark "<account>"
+              //   text    : What is the state of this account before you leave it?
+              //   row 1   : [ ] Pending file / message (still need something)   <- ALWAYS this one
+              //   row 2   : [ ] Downloaded file (marks the account used)        <- NEVER this one
+              //   buttons : Stay (only sometimes)  |  Save and leave (disabled until a row is ticked)
+              // It can appear at ANY moment, so a watcher coroutine polls for it during the whole run.
+              // ------------------------------------------------------------------
+              private val markDialogMutex = Mutex()
+
+              private fun isMarkSaveNode(n: AccessibilityNodeInfo): Boolean =
+                  n.isVisibleToUser && (
+                      nodeTextMatchesExact(n, "Save and leave") ||
+                          nodeTextMatchesExact(n, "Save and close")
+                      )
+
+              private fun markDialogVisible(): Boolean = findBestNode { n ->
+                  isMarkSaveNode(n) ||
+                      (n.isVisibleToUser && (
+                          nodeTextMatchesContains(n, "What is the state of this account") ||
+                              nodeTextMatchesContains(n, "Pending file / message")
+                          ))
+              } != null
+
+              private fun findMarkSaveButton(): AccessibilityNodeInfo? = findBestNode { isMarkSaveNode(it) }
+
+              /** The "Pending file / message" row, matched by its exact label (not the Pending filter chip or PENDING pills). */
+              private fun findPendingRow(): AccessibilityNodeInfo? = findBestNode { n ->
+                  n.isVisibleToUser && !boundsOf(n).isEmpty && nodeTextMatchesContains(n, "Pending file")
+              }
+
+              /** true / false when the row exposes its checked state, null when it does not. */
+              private fun pendingRowChecked(): Boolean? {
+                  var cur: AccessibilityNodeInfo? = findPendingRow()
+                  for (i in 0..3) {
+                      if (cur == null) return null
+                      try { cur.refresh() } catch (_: Throwable) { }
+                      if (cur.isCheckable) return cur.isChecked
+                      cur = cur.parent
+                  }
+                  return null
+              }
+
+              /** Works on the open dialog until it is gone. No timeout: it never gives up. */
+              private suspend fun handleMarkDialogNow() {
+                  AutomationState.log("Mark dialog detected: ticking 'Pending file / message' then Save")
+                  var loops = 0
+                  while (markDialogVisible()) {
+                      loops++
+                      val save = findMarkSaveButton()
+                      if (save != null && save.isEnabled && pendingRowChecked() != false) {
+                          // A row is ticked (Save is only enabled then) and it is Pending -> save.
+                          AutomationState.log("Pending ticked; pressing Save")
+                          clickOrTapNode(save)
+                          delay(1300)
+                          continue
+                      }
+                      val row = findPendingRow()
+                      if (row != null) {
+                          if (loops % 4 == 1) AutomationState.log("Tapping Pending row (try $loops)")
+                          clickOrTapNode(row)
+                          delay(800)
+                      } else {
+                          delay(400)
+                      }
+                  }
+                  AutomationState.log("Mark dialog dismissed")
+              }
+
+              /** Background watcher: runs for the whole automation and answers the dialog whenever it shows up. */
+              private suspend fun runMarkDialogWatcher() {
+                  while (true) {
+                      try {
+                          if (!markDialogMutex.isLocked && markDialogVisible()) {
+                              markDialogMutex.withLock {
+                                  if (markDialogVisible()) handleMarkDialogNow()
+                              }
+                          }
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: Throwable) {
+                          AutomationState.log("Mark watcher error: ${e.message}")
+                      }
+                      delay(350)
+                  }
+              }
+
+              /**
+               * Optional explicit check used at known points (e.g. right after Back). Waits up to timeoutMs for the
+               * dialog to show up; once it has, it stays until the dialog is gone. The watcher covers all other moments.
+               */
+              private suspend fun handleMarkDialogIfPresent(timeoutMs: Long): Boolean {
+                  waitForBestNode(timeoutMs) { n ->
+                      isMarkSaveNode(n) ||
+                          (n.isVisibleToUser && nodeTextMatchesContains(n, "Pending file / message"))
+                  } ?: return false
+                  markDialogMutex.withLock {
+                      if (markDialogVisible()) handleMarkDialogNow()
+                  }
+                  return true
+              }
+
+              /** Taps the "All" filter chip so no filter can hide the account we are looking for. */
+              private suspend fun ensureAllFilter() {
+                  val re = Regex("^All\\s*\\d+$")
+                  val chip = findBestNode { n ->
+                      n.isVisibleToUser && (
+                          re.matches(n.text?.toString()?.trim() ?: "") ||
+                              re.matches(n.contentDescription?.toString()?.trim() ?: "")
+                          )
+                  }
+                  if (chip != null) {
+                      clickOrTapNode(chip)
+                      delay(600)
+                  } else {
+                      AutomationState.log("'All' filter chip not found")
+                  }
+              }
+
+              /** Bottom edge of the filter chip row; account cards must be below it to be tappable. */
+              private fun listTopLimit(): Int {
+                  val (_, screenH) = screenSize()
+                  val re = Regex("^(All|Fresh|Pending|Used)\\s*\\d+$")
+                  val bottoms = allNodes()
+                      .filter { n -> n.isVisibleToUser && re.matches(n.text?.toString()?.trim() ?: "") }
+                      .map { boundsOf(it).bottom }
+                  return bottoms.maxOrNull() ?: (screenH * 0.14f).toInt()
+              }
+
+              private fun nodeMatchesRegex(n: AccessibilityNodeInfo, re: Regex): Boolean {
+                  val t = n.text?.toString() ?: ""
+                  val d = n.contentDescription?.toString() ?: ""
+                  return re.containsMatchIn(t) || re.containsMatchIn(d)
+              }
+
+              private fun visibleAccountSignature(): String {
+                  val re = Regex("Account\\s+\\d+")
+                  return allNodes()
+                      .filter { it.isVisibleToUser }
+                      .mapNotNull { re.find(combinedNodeText(it))?.value }
+                      .distinct()
+                      .joinToString("|")
+              }
+
+              /**
+               * Finds the card of "Account N" in the Profiles list. The card text is merged with its
+               * status pill / info lines, so this matches the START of the text and not the whole text.
+               * Scans down to the end of the list, then back up (the scroll position is now remembered).
+               */
+              private suspend fun findAccountCard(acctNum: Int): AccessibilityNodeInfo? {
+                  val re = Regex("(?:^|[\\n,]\\s*)Account\\s+$acctNum(?!\\d)")
+                  val (_, screenH) = screenSize()
+
+                  fun findNow(): AccessibilityNodeInfo? {
+                      val top = listTopLimit()
+                      return findBestNode { n ->
+                          val r = boundsOf(n)
+                          n.isVisibleToUser && !r.isEmpty &&
+                              r.top >= top &&
+                              r.bottom < (screenH * 0.88f) &&
+                              nodeMatchesRegex(n, re)
+                      }
+                  }
+
+                  findNow()?.let { return it }
+
+                  // Scroll infinitely (until end of list in each direction) looking for the card.
+                  for (goDown in listOf(true, false)) {
+                      var lastSig: String? = null
+                      var stuckCount = 0
+                      while (true) {
+                          if (goDown) scrollListDown() else scrollListUp()
+                          delay(700)
+                          findNow()?.let { return it }
+                          val sig = visibleAccountSignature()
+                          if (sig == lastSig) {
+                              stuckCount++
+                              if (stuckCount >= 3) break   // list did not move 3x: end of list reached
+                          } else {
+                              stuckCount = 0
+                          }
+                          lastSig = sig
+                      }
+                  }
+                  return null
+              }
+
+              /** After leaving an account the app marks it. Put it back to FRESH through the card's three-dot menu. */
+              private suspend fun markAccountFresh(acctNum: Int) {
+                  ensureAllFilter()
+                  var card = findAccountCard(acctNum)
+                  while (card == null) {
+                      AutomationState.log("Account $acctNum card not found to mark it fresh; retrying...")
+                      delay(900)
+                      ensureAllFilter()
+                      card = findAccountCard(acctNum)
+                  }
+                  val cr = boundsOf(card)
+                  val (screenW, _) = screenSize()
+
+                  val menuBtn = allNodes()
+                      .filter { n -> n.isVisibleToUser && combinedNodeText(n).trim() == "\u22EE" }
+                      .minByOrNull { abs(boundsOf(it).centerY() - cr.centerY()) }
+
+                  if (menuBtn != null) {
+                      clickOrTapNode(menuBtn)
+                  } else {
+                      AutomationState.log("Three-dot button not found; tapping where it should be")
+                      tap(cr.right - screenW * 0.065f, cr.centerY().toFloat())
+                  }
+                  delay(800)
+
+                  // Wait infinitely for the "Mark fresh" menu item.
+                  val item = run {
+                      var n: AccessibilityNodeInfo? = null
+                      var c = 0
+                      while (n == null) {
+                          c++
+                          n = findBestNode { x -> x.isVisibleToUser && nodeTextMatchesExact(x, "Mark fresh") }
+                          if (n == null) {
+                              if (c % 6 == 0) AutomationState.log("Waiting for Mark fresh menu item (poll $c)...")
+                              delay(500)
+                          }
+                      }
+                      n
+                  }
+                  if (false) {   // kept for structure; item is never null here
+                      AutomationState.log("'Mark fresh' menu item did not appear")
+                      return
+                  }
+                  if (!item.isEnabled) {
+                      AutomationState.log("Account $acctNum is already fresh")
+                      performGlobalAction(GLOBAL_ACTION_BACK)   // closes the open menu only
+                      delay(600)
+                      return
+                  }
+                  clickOrTapNode(item)
+                  delay(900)
+                  val after = findAccountCard(acctNum)
+                  val txt = if (after != null) combinedNodeText(after).replace("\n", " ").take(80) else "(card not visible)"
+                  AutomationState.log("Account $acctNum set to fresh: $txt")
+              }
+
+              /**
+               * Leaves the account with the app's own Back button (so the app's state stays consistent),
+               * answers the mark dialog, sets the account back to FRESH, then closes the app.
+               */
+              private suspend fun stepClaudeLeaveAccount(claudePkg: String, acctNum: Int) {
+                  if (currentPkg() != claudePkg) {
+                      launchApp(claudePkg)
+                      delay(1500)
+                  }
+                  dismissKeyboardIfOpen()
+
+                  // Wait infinitely for the app's Back button.
+                  val back = run {
+                      var n: AccessibilityNodeInfo? = null
+                      var c = 0
+                      while (n == null) {
+                          c++
+                          val (w, h) = screenSize()
+                          n = findBestNode { x ->
+                              val r = boundsOf(x)
+                              x.isVisibleToUser && isReasonableControlRect(r, w, h) &&
+                                  r.top < h * 0.22f && r.left < w * 0.30f &&
+                                  nodeTextMatchesExact(x, "Back")
+                          }
+                          if (n == null) {
+                              if (c % 6 == 0) AutomationState.log("Waiting for app Back button (poll $c)...")
+                              delay(500)
+                          }
+                      }
+                      n
+                  }
+                  if (false) {   // back is never null here; kept for structure
+                      AutomationState.log("App 'Back' button not found; closing the app instead")
+                      closeCurrentAppFromRecents()
+                      return
+                  }
+                  clickOrTapNode(back)
+                  delay(900)
+
+                  if (!handleMarkDialogIfPresent(4_000)) {
+                      AutomationState.log("No mark dialog appeared after Back")
+                  }
+
+                  // Infinite wait for the Accounts list after leaving an account.
+                  run {
+                      var c = 0
+                      while (true) {
+                          c++
+                          val f = findBestNode { n -> nodeTextMatchesExact(n, "Accounts") || nodeTextMatchesContains(n, "+ Add account") }
+                          if (f != null) break
+                          if (c % 8 == 0) AutomationState.log("Waiting for Accounts list after Back (poll $c)...")
+                          delay(500)
+                      }
+                  }
+
+                  while (true) {
+                      try {
+                          markAccountFresh(acctNum)
+                          break
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: Throwable) {
+                          AutomationState.log("Could not set Account $acctNum to fresh (${e.message}); retrying...")
+                          delay(1000)
+                      }
+                  }
+
+                  closeCurrentAppFromRecents()
+              }
+
+              // ------------------------------------------------------------------
+              // STEP 2: Claude Profiles - Open Account N, wait for sign-in page,
+              //         write email ONCE, verify it, press keyboard Enter/Go. As soon
+              //         as the page changes, move on. Fallback: "Continue with email".
+              // ------------------------------------------------------------------
+              private suspend fun stepClaudeEnterEmail(claudePkg: String, acctNum: Int, email: String) {
+                  launchApp(claudePkg)
+                  delay(2000)
+
+                  // v4.4: an account that was left without a mark is asked about on the list screen.
+                  handleMarkDialogIfPresent(1_500)
+
+                  if (findBestNode { nodeTextMatchesExact(it, "Accounts") } == null &&
+                      findAppBackButton() != null
+                  ) {
+                      // Still inside an account (or Files/Rules): go back. Leaving an account opens the mark dialog.
+                      findAppBackButton()?.let { clickOrTapNode(it) }
+                      delay(1200)
+                      handleMarkDialogIfPresent(3_000)
+                  }
+
+                  // Infinite wait for the Accounts list.
+                  run {
+                      var acctPollCount = 0
+                      while (true) {
+                          acctPollCount++
+                          val found = findBestNode {
+                              nodeTextMatchesExact(it, "Accounts") || nodeTextMatchesContains(it, "+ Add account")
+                          }
+                          if (found != null) break
+                          if (acctPollCount % 8 == 0) AutomationState.log("Waiting for Accounts list (poll $acctPollCount)...")
+                          delay(500)
+                      }
+                  }
+
+                  ensureAllFilter()
+
+                  var targetNode: AccessibilityNodeInfo? = findAccountCard(acctNum)
+
+                  if (targetNode == null) {
+                      for (k in 1..5) {
+                          val addBtn = findBestNode { n ->
+                              n.isVisibleToUser && nodeTextMatchesContains(n, "Add account")
+                          } ?: break
+                          AutomationState.log("Account $acctNum is missing; adding an account (#$k)")
+                          clickOrTapNode(addBtn)
+                          delay(900)
+                          targetNode = findAccountCard(acctNum)
+                          if (targetNode != null) break
+                      }
+                  }
+
+                  // If still null after the add-account attempts, wait infinitely.
+                  if (targetNode == null) {
+                      AutomationState.log("Account $acctNum not found yet; waiting infinitely...")
+                      while (targetNode == null) {
+                          delay(800)
+                          ensureAllFilter()
+                          targetNode = findAccountCard(acctNum)
+                      }
+                  }
+                  val target = targetNode!!
+
+                  val cardText = combinedNodeText(target)
+                  if (cardText.contains("USED") || cardText.contains("PENDING")) {
+                      AutomationState.log("WARNING: Account $acctNum is not FRESH (${cardText.replace("\n", " ").take(60)})")
+                  }
+
+                  clickOrTapNode(target)
+                  delay(2000)
+
+                  // Wait infinitely for the sign-in page; it may take a long time on slow devices.
+                  run {
+                      var signinPollCount = 0
+                      while (true) {
+                          signinPollCount++
+                          val found = findBestNode { n ->
+                              n.isVisibleToUser && (
+                                  nodeTextMatchesContains(n, "Enter your email") ||
+                                  nodeTextMatchesExact(n, "Continue with email") ||
+                                  nodeTextMatchesContains(n, "The AI for problem solvers")
+                              )
+                          }
+                          if (found != null) break
+                          if (signinPollCount % 10 == 0) {
+                              AutomationState.log("Still waiting for Claude sign-in page (poll $signinPollCount)...")
+                          }
+                          delay(500)
+                      }
+                  }
+
+                  // Page loads fast; short settle only
+                  delay(900)
+
+                  var emailField = findEmailFieldNode()
+                  if (emailField == null) {
+                      scrollSignInSafe()
+                      delay(800)
+                      emailField = findEmailFieldNode()
+                  }
+                  // Wait infinitely for the email input field.
+                  if (emailField == null) {
+                      AutomationState.log("Email input field not found yet; waiting...")
+                      while (emailField == null) {
+                          delay(600)
+                          scrollSignInSafe()
+                          delay(600)
+                          emailField = findEmailFieldNode()
+                      }
+                  }
+
+                  var emailEntered = false
+                  for (attempt in 1..3) {
+                      // Re-locate the email field freshly each attempt to avoid stale references.
+                      val freshField = findEmailFieldNode() ?: emailField
+                      val fr = boundsOf(freshField)
+                      AutomationState.log("Entering email (attempt $attempt) at bounds $fr cls=${freshField.className} editable=${freshField.isEditable}")
+
+                      // Safety guard: verify this node is an editable/input node, NOT a button.
+                      val cls = freshField.className?.toString() ?: ""
+                      val isInputNode = freshField.isEditable ||
+                          cls.contains("EditText", ignoreCase = true) ||
+                          cls.contains("WebView", ignoreCase = true)
+                      if (!isInputNode) {
+                          AutomationState.log("Skipping: selected node is not an input field (cls=$cls); re-searching...")
+                          delay(600)
+                          continue
+                      }
+
+                      // Also guard: the node must be BELOW the forbidden zone (Apple/Google buttons).
+                      val minTop = forbiddenBottom()
+                      if (fr.top < minTop) {
+                          AutomationState.log("Skipping: email field candidate is inside forbidden zone (top=${fr.top}, minTop=$minTop)")
+                          delay(600)
+                          continue
+                      }
+
+                      freshField.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                      freshField.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                      delay(600)
+
+                      if (rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) == null) {
+                          // Only tap if safe (not on a forbidden button)
+                          if (!safeTap(fr.centerX().toFloat(), fr.centerY().toFloat())) {
+                              AutomationState.log("safeTap blocked the email field tap — skipping attempt")
+                              delay(700)
+                              continue
+                          }
+                          delay(700)
+                      }
+
+                      // After focusing, grab whatever is actually focused now.
+                      val focusedNode = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                      val targetInput = when {
+                          focusedNode != null && focusedNode.isEditable -> focusedNode
+                          else -> findEmailFieldNode() ?: freshField
+                      }
+
+                      // Final safety: reject if targetInput looks like a button
+                      val tCls = targetInput.className?.toString() ?: ""
+                      if (!targetInput.isEditable &&
+                          !tCls.contains("EditText", ignoreCase = true) &&
+                          !tCls.contains("WebView", ignoreCase = true)) {
+                          AutomationState.log("Focused node is not editable (cls=$tCls); retrying...")
+                          delay(600)
+                          continue
+                      }
+
+                      if (writeTextExactly(targetInput, email)) {
+                          emailEntered = true
+                          break
+                      }
+                      delay(500)
+                  }
+
+                  // If 3 attempts failed, wait and keep retrying infinitely rather than aborting.
+                  if (!emailEntered) {
+                      AutomationState.log("Could not type email in 3 attempts; retrying infinitely...")
+                      var retryCount = 0
+                      while (!emailEntered) {
+                          retryCount++
+                          delay(1000)
+                          val retryField = findEmailFieldNode() ?: emailField
+                          val rf = boundsOf(retryField)
+                          retryField.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                          retryField.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                          delay(600)
+                          val rtInput = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                              ?: findEmailFieldNode() ?: retryField
+                          if (writeTextExactly(rtInput, email)) {
+                              emailEntered = true
+                              AutomationState.log("Email entered on infinite-retry attempt $retryCount")
+                          } else {
+                              if (retryCount % 3 == 0) {
+                                  scrollSignInSafe()
+                                  delay(600)
+                              }
+                              AutomationState.log("Email retry $retryCount failed; will keep trying...")
+                          }
+                      }
+                  }
+                  AutomationState.log("Verified email entered in field once: $email")
+
+                  fun isSentScreen(n: AccessibilityNodeInfo) = n.isVisibleToUser && (
+                      nodeTextMatchesContains(n, "Enter verification code") ||
+                          nodeTextMatchesContains(n, "Verify email address") ||
+                          nodeTextMatchesContains(n, "Check your email")
+                      )
+
+                  // 1) Try keyboard Go/Enter first
+                  val focusedInputNode = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                  if (focusedInputNode != null || isKeyboardOpen()) {
+                      AutomationState.log("Pressing keyboard Go/Enter...")
+                      pressKeyboardEnter(focusedInputNode)
+                  }
+
+                  // Page loads fast: a short wait is enough to see if it changed
+                  var sent = waitForBestNode(6_000) { isSentScreen(it) }
+
+                  // 2) Fallback: the 'Continue with email' button
+                  if (sent == null) {
+                      AutomationState.log("Enter didn't submit; using 'Continue with email' button")
+                      dismissKeyboardIfOpen()
+                      delay(600)
+
+                      // Maybe the page changed while we were dismissing the keyboard
+                      sent = findBestNode { isSentScreen(it) }
+                      if (sent == null) {
+                          // Infinite wait for "Continue with email" button — keep scrolling until it appears.
+                          // Infinite loop: find the button, tap it, retry if safeTap is blocked.
+                          var cwePollCount = 0
+                          while (true) {
+                              cwePollCount++
+                              val b = findExactContinueWithEmailButton()
+                              if (b != null) {
+                                  val btnRect = boundsOf(b)
+                                  AutomationState.log("Clicking 'Continue with email' at $btnRect")
+                                  if (safeTap(btnRect.centerX().toFloat(), btnRect.centerY().toFloat())) {
+                                      break  // tap succeeded; fall through to wait for sent screen
+                                  }
+                                  AutomationState.log("safeTap blocked Continue with email; scrolling and retrying...")
+                                  scrollSignInSafe()
+                                  delay(800)
+                                  continue  // re-find the button and try again
+                              }
+                              if (cwePollCount % 5 == 0) {
+                                  scrollSignInSafe()
+                                  delay(800)
+                              } else {
+                                  delay(400)
+                              }
+                              AutomationState.log("Waiting for 'Continue with email' button (poll $cwePollCount)...")
+                          }
+                          // Infinite wait for the email-sent screen.
+                          sent = run {
+                              var n: AccessibilityNodeInfo? = null
+                              var c = 0
+                              while (n == null) {
+                                  c++
+                                  n = findBestNode { isSentScreen(it) }
+                                  if (n == null) { if (c % 6 == 0) AutomationState.log("Waiting for email-sent screen (poll $c)..."); delay(500) }
+                              }
+                              n
+                          }
+                      }
+                  }
+
+                  if (sent == null) {
+                      AutomationState.log("Verification prompt not detected; continuing to Gmail anyway")
+                      delay(1500)
+                  } else {
+                      AutomationState.log("Email sent screen detected -> going to Gmail")
+                      delay(400)
+                  }
+              }
+
+              /** Rects of the sign-in buttons we must NEVER touch: Apple, Google, Download / Get the app. */
+              private fun forbiddenRects(): List<Rect> {
+                  val (_, screenH) = screenSize()
+                  return allNodes().filter { n ->
+                      if (!n.isVisibleToUser || n.isEditable) return@filter false
+                      val t = combinedNodeText(n)
+                      if (t.contains("@")) return@filter false
+                      t.contains("Apple", ignoreCase = true) ||
+                          t.contains("Google", ignoreCase = true) ||
+                          t.contains("Download", ignoreCase = true) ||
+                          t.contains("Get the app", ignoreCase = true)
+                  }.map { boundsOf(it) }
+                      .filter { !it.isEmpty && it.height() < screenH * 0.25f }
+              }
+
+              private fun forbiddenBottom(): Int = forbiddenRects().maxOfOrNull { it.bottom } ?: 0
+
+              private suspend fun safeTap(x: Float, y: Float): Boolean {
+                  val bad = forbiddenRects().firstOrNull { it.contains(x.toInt(), y.toInt()) }
+                  if (bad != null) {
+                      AutomationState.log("BLOCKED tap at ($x, $y): inside forbidden control $bad")
+                      return false
+                  }
+                  tap(x, y)
+                  return true
+              }
+
+              private suspend fun scrollSignInSafe() {
+                  val (w, h) = screenSize()
+                  swipe(w * 0.08f, h * 0.70f, w * 0.08f, h * 0.45f, 320L)
+              }
+
+              private fun findEmailFieldNode(): AccessibilityNodeInfo? {
+                  val (screenW, screenH) = screenSize()
+                  val minTop = forbiddenBottom()
+                  return findBestNode { n ->
+                      if (!n.isVisibleToUser) return@findBestNode false
+                      val r = boundsOf(n)
+                      if (!isReasonableControlRect(r, screenW, screenH)) return@findBestNode false
+                      if (r.top < minTop) return@findBestNode false
+                      val allText = combinedNodeText(n)
+                      if (allText.contains("Google", ignoreCase = true) ||
+                          allText.contains("Apple", ignoreCase = true) ||
+                          allText.contains("Download", ignoreCase = true) ||
+                          allText.contains("Continue with email", ignoreCase = true)
+                      ) {
+                          return@findBestNode false
+                      }
+                      val hint = n.hintText?.toString() ?: ""
+                      val txt = n.text?.toString() ?: ""
+                      val desc = n.contentDescription?.toString() ?: ""
+                      hint.contains("Enter your email", ignoreCase = true) ||
+                          txt.contains("Enter your email", ignoreCase = true) ||
+                          desc.contains("Enter your email", ignoreCase = true) ||
+                          (n.isEditable && n.className?.toString()?.contains("EditText") == true)
+                  }
+              }
+
+              private fun findExactContinueWithEmailButton(): AccessibilityNodeInfo? {
+                  val (screenW, screenH) = screenSize()
+                  val minTop = forbiddenBottom()
+                  return findBestNode { n ->
+                      if (!n.isVisibleToUser) return@findBestNode false
+                      val r = boundsOf(n)
+                      if (!isReasonableControlRect(r, screenW, screenH)) return@findBestNode false
+                      if (r.top < minTop) return@findBestNode false
+                      val t = n.text?.toString()?.trim() ?: ""
+                      val d = n.contentDescription?.toString()?.trim() ?: ""
+                      val matches = t.equals("Continue with email", ignoreCase = true) ||
+                          d.equals("Continue with email", ignoreCase = true)
+                      matches &&
+                          !t.contains("Google", ignoreCase = true) &&
+                          !t.contains("Apple", ignoreCase = true)
+                  }
+              }
+
+              // ------------------------------------------------------------------
+              // STEP 3: Gmail - Poll for the new Anthropic email (addressed to the
+              //         current duck address), open it, scroll in steps until the
+              //         "Sign in" button is visible, long-press, Copy link.
+              // ------------------------------------------------------------------
+              private fun findTopAnthropicRow(screenH: Int): AccessibilityNodeInfo? =
+                  allNodes().filter { n ->
+                      val r = boundsOf(n)
+                      n.isVisibleToUser && !r.isEmpty &&
+                          r.top > (screenH * 0.14f) && r.bottom < (screenH * 0.88f) &&
+                          (nodeTextMatchesContains(n, "Anthropic") || nodeTextMatchesContains(n, "Your secure link to Claude"))
+                  }.minByOrNull { boundsOf(it).top }
+
+              private fun hasToHeaderLine(): Boolean = allNodes().any { n ->
+                  n.isVisibleToUser && combinedNodeText(n).trim().startsWith("to ", ignoreCase = true)
+              }
+
+              private suspend fun scrollEmailBody() {
+                  val (w, h) = screenSize()
+                  swipe(w * 0.5f, h * 0.70f, w * 0.5f, h * 0.42f, 350L)
+              }
+
+              private fun currentPkg(): String? = rootInActiveWindow?.packageName?.toString()
+
+              private fun isGmailInbox(): Boolean =
+                  findBestNode { nodeTextMatchesContains(it, "Search in mail") } != null
+
+              /** Brings Gmail back to the front if anything (e.g. Claude Profiles) stole focus. */
+              private suspend fun ensureAppForeground(pkg: String) {
+                  if (currentPkg() == pkg) return
+                  AutomationState.log("Gmail lost focus (now ${currentPkg()}); bringing it back")
+                  launchApp(pkg)
+                  delay(1500)
+              }
+
+              /** BACK only when we are INSIDE an email. At the inbox, BACK would exit Gmail to the previous app. */
+              private suspend fun gmailBackToInbox(pkg: String) {
+                  ensureAppForeground(pkg)
+                  if (isGmailInbox()) return
+                  performGlobalAction(GLOBAL_ACTION_BACK)
+                  delay(900)
+                  ensureAppForeground(pkg)
+              }
+
+              private suspend fun stepGmailCopyMagicLink(gmailPkg: String, duckEmail: String) {
+                  launchApp(gmailPkg)
+                  delay(2000)
+
+                  ensureAppForeground(gmailPkg)
+                  if (!isGmailInbox() && currentPkg() == gmailPkg) {
+                      // Only press BACK if we're inside an email/screen, and wait for the inbox first
+                      delay(1500)
+                      if (!isGmailInbox()) gmailBackToInbox(gmailPkg)
+                  }
+                  // Wait infinitely for Gmail inbox.
+                  run {
+                      var gmailPollCount = 0
+                      while (true) {
+                          gmailPollCount++
+                          val found = findBestNode { n ->
+                              nodeTextMatchesContains(n, "Search in mail") || nodeTextMatchesExact(n, "Primary")
+                          }
+                          if (found != null) break
+                          if (gmailPollCount % 8 == 0) AutomationState.log("Waiting for Gmail inbox (poll $gmailPollCount)...")
+                          delay(500)
+                      }
+                  }
+
+                  val (w, h) = screenSize()
+                  val firstWord = duckEmail.substringBefore("-")
+
+                  // Poll until the email addressed to THIS duck address shows up (max ~75s).
+                  // Only waits as long as the email actually takes to arrive.
+                  // Infinite wait: keep polling until the email arrives or the user stops the service.
+                  var opened = false
+                  var attempt = 0
+                  while (true) {
+                      attempt++
+                      ensureAppForeground(gmailPkg)
+                      pullToRefresh()
+                      delay(2500)
+
+                      val row = findTopAnthropicRow(h)
+                      if (row == null) {
+                          AutomationState.log("Waiting for Anthropic email... (try $attempt)")
+                          delay(2500)
+                          continue
+                      }
+
+                      clickOrTapNode(row)
+                      delay(1800)
+                      ensureAppForeground(gmailPkg)
+
+                      if (isGmailInbox()) {
+                          AutomationState.log("Email did not open yet (still inbox); retrying...")
+                          delay(1500)
+                          continue
+                      }
+
+                      if (isTextVisibleOnScreen(firstWord)) {
+                          AutomationState.log("Opened email addressed to $duckEmail")
+                          opened = true
+                          break
+                      }
+                      if (!hasToHeaderLine() && attempt >= 4) {
+                          AutomationState.log("Header unreadable; accepting top Anthropic email")
+                          opened = true
+                          break
+                      }
+                      AutomationState.log("Top email is not for $duckEmail yet; waiting for the new one...")
+                      gmailBackToInbox(gmailPkg)
+                      delay(2500)
+                  }
+                  // opened is always true because the while(true) loop only breaks when opened=true
+
+                  // Scroll in steps until "Sign in" sits in the safe zone
+                  var signIn: AccessibilityNodeInfo? = null
+                  for (i in 0 until 60) {   // scroll up to 60 times; email body can be long
+                      val b = findBestNode { isGmailSignInButton(it) }
+                      if (b != null) {
+                          val r = boundsOf(b)
+                          if (r.top > h * 0.18f && r.bottom < h * 0.80f) {
+                              signIn = b
+                              break
+                          }
+                      }
+                      scrollEmailBody()
+                      delay(700)
+                  }
+
+                  val tapX: Float
+                  val tapY: Float
+                  if (signIn != null) {
+                      val r = boundsOf(signIn)
+                      tapX = r.centerX().toFloat()
+                      tapY = r.centerY().toFloat()
+                  } else {
+                      // Fallback: button sits just below "This link expires in 10 minutes"
+                      val anchor = findBestNode { n -> n.isVisibleToUser && nodeTextMatchesContains(n, "expires in") }
+                          ?: run {
+                          // Keep scrolling until Sign in anchor appears
+                          var anchor2: AccessibilityNodeInfo? = null
+                          var sc = 0
+                          while (anchor2 == null) {
+                              sc++
+                              scrollEmailBody()
+                              delay(600)
+                              anchor2 = findBestNode { n -> n.isVisibleToUser && nodeTextMatchesContains(n, "expires in") }
+                              if (anchor2 == null && sc % 5 == 0) AutomationState.log("Waiting for email expires anchor (poll $sc)...")
+                          }
+                          anchor2
+                      }
+                      val ar = boundsOf(anchor)
+                      tapX = w * 0.5f
+                      tapY = ar.bottom + h * 0.07f
+                      AutomationState.log("Using anchor fallback for Sign in at ($tapX, $tapY)")
+                  }
+
+                  longPress(tapX, tapY, 950L)
+                  delay(1200)
+
+                  // Wait infinitely for the "Copy link" context menu.
+                  val copyMenu = run {
+                      var n: AccessibilityNodeInfo? = null
+                      var c = 0
+                      while (n == null) {
+                          c++
+                          n = findBestNode { x ->
+                              x.isVisibleToUser && (
+                                  nodeTextMatchesContains(x, "Copy URL") ||
+                                  nodeTextMatchesContains(x, "Copy link address") ||
+                                  nodeTextMatchesContains(x, "Copy link")
+                              )
+                          }
+                          if (n == null) {
+                              if (c % 4 == 0) AutomationState.log("Waiting for Copy link menu (poll $c)...")
+                              if (c == 6) {
+                                  // Re-do the long-press; first attempt may have been off-target.
+                                  AutomationState.log("Re-attempting long-press for Copy link...")
+                                  longPress(tapX, tapY, 950L)
+                              }
+                              delay(500)
+                          }
+                      }
+                      n
+                  }
+
+                  clickOrTapNode(copyMenu)
+                  delay(800)
+
+                  closeCurrentAppFromRecents()
+              }
+
+              private fun isGmailSignInButton(n: AccessibilityNodeInfo): Boolean {
+                  if (!n.isVisibleToUser) return false
+                  val r = boundsOf(n)
+                  val (screenW, screenH) = screenSize()
+                  if (!isReasonableControlRect(r, screenW, screenH)) return false
+                  val t = n.text?.toString()?.trim() ?: ""
+                  val d = n.contentDescription?.toString()?.trim() ?: ""
+                  fun ok(s: String) = s.equals("Sign in", ignoreCase = true) ||
+                      (s.length <= 12 && s.contains("Sign in", ignoreCase = true) && !s.contains("Claude", ignoreCase = true))
+                  return ok(t) || ok(d)
+              }
+
+              // ------------------------------------------------------------------
+              // STEP 4: Claude Profiles - Paste link & finish onboarding cleanly.
+              //         "Chat home" only counts as DONE when no onboarding UI is
+              //         visible and the chat has stayed stable for several seconds.
+              //         v1.8: then leaves through the app's Back button, answers the
+              //         mark dialog and sets the account back to FRESH.
+              // ------------------------------------------------------------------
+              private fun onboardingVisible(): Boolean {
+                  val buttons = listOf(
+                      "Set up later", "Skip", "Continue", "Create account",
+                      "Use Claude for free", "Get the app", "Paste link"
+                  )
+                  if (buttons.any { findExactButton(it) != null }) return true
+                  val phrases = listOf(
+                      "What’s your name", "What's your name", "Enter your name",
+                      "Before your first chat", "Do more with Claude", "I agree to Anthropic",
+                      "Plans that grow", "What kind of work", "Enter verification code",
+                      "Check your email", "Subscribe to occasional"
+                  )
+                  return phrases.any { p ->
+                      findBestNode { n -> n.isVisibleToUser && nodeTextMatchesContains(n, p) } != null
+                  }
+              }
+
+              private fun chatHomeVisible(): Boolean = findBestNode { n ->
+                  n.isVisibleToUser && (
+                      nodeTextMatchesContains(n, "How can I help you today") ||
+                          nodeTextMatchesContains(n, "Let’s noodle") ||
+                          nodeTextMatchesContains(n, "Let's noodle")
+                      )
+              } != null
+
+              private suspend fun stepClaudeFinishSignup(claudePkg: String, profileName: String, acctNum: Int) {
+                  launchApp(claudePkg)
+                  delay(2000)
+
+                  // Try to find "Paste link" immediately; if not visible, the app probably restarted.
+                  // Wait infinitely in either case.
+                  var pasteLinkBtn = findBestNode { n ->
+                      n.isVisibleToUser && nodeTextMatchesExact(n, "Paste link")
+                  }
+
+                  if (pasteLinkBtn == null) {
+                      AutomationState.log("'Paste link' not visible; app probably restarted. Reopening Account $acctNum")
+                      handleMarkDialogIfPresent(2_500)
+                      ensureAllFilter()
+
+                      // Find the card — infinite scroll search.
+                      var card: AccessibilityNodeInfo? = null
+                      while (card == null) {
+                          card = findAccountCard(acctNum)
+                          if (card == null) {
+                              AutomationState.log("Account $acctNum card not found yet; waiting...")
+                              delay(800)
+                          }
+                      }
+                      clickOrTapNode(card)
+                      delay(2500)
+
+                      // Wait infinitely for Paste link.
+                      var pastePollCount = 0
+                      while (pasteLinkBtn == null) {
+                          pastePollCount++
+                          pasteLinkBtn = findBestNode { n ->
+                              n.isVisibleToUser && nodeTextMatchesExact(n, "Paste link")
+                          }
+                          if (pasteLinkBtn == null) {
+                              if (pastePollCount % 6 == 0) AutomationState.log("Waiting for Paste link button (poll $pastePollCount)...")
+                              delay(600)
+                          }
+                      }
+                  }
+                  val finalPasteBtn = pasteLinkBtn!!
+                  clickOrTapNode(finalPasteBtn)
+                  delay(900)
+
+                  // Infinite wait for "Paste from clipboard".
+                  val pasteFromClip = run {
+                      var n: AccessibilityNodeInfo? = null
+                      var c = 0
+                      while (n == null) {
+                          c++
+                          n = findBestNode { x -> x.isVisibleToUser && nodeTextMatchesContains(x, "Paste from clipboard") }
+                          if (n == null) { if (c % 6 == 0) AutomationState.log("Waiting for Paste from clipboard (poll $c)..."); delay(500) }
+                      }
+                      n
+                  }
+                  clickOrTapNode(pasteFromClip)
+                  delay(600)
+
+                  // Infinite wait for "Open" dialog button.
+                  val openBtn = run {
+                      var n: AccessibilityNodeInfo? = null
+                      var c = 0
+                      while (n == null) {
+                          c++
+                          n = findBestNode { x -> x.isVisibleToUser && nodeTextMatchesExact(x, "Open") }
+                          if (n == null) { if (c % 6 == 0) AutomationState.log("Waiting for Open button (poll $c)..."); delay(500) }
+                      }
+                      n
+                  }
+                  clickOrTapNode(openBtn)
+                  delay(3000)
+
+                  // Infinite wait: keep running until the signup finishes or user stops the service.
+                  var lastActionAt = System.currentTimeMillis()
+                  var nameEntered = false
+                  var chatHomeSince = 0L
+                  termsBlindTapped = false
+                  val (screenW, screenH) = screenSize()
+
+                  while (true) {
+
+                      // 1. TERMS SCREEN: tick ONLY the 1st checkbox, verify it,
+                      //    and only then press "Create account" / "Continue".
+                      if (isTermsScreen()) {
+                          chatHomeSince = 0L
+                          val ticked = ensureTermsChecked(screenW, screenH)
+                          if (ticked) {
+                              val btn = findExactButton("Create account") ?: findExactContinueButton()
+                              if (btn != null) {
+                                  if (boundsOf(btn).bottom > screenH * 0.90f) {
+                                      scrollDownSmall()
+                                      delay(700)
+                                  }
+                                  (findExactButton("Create account") ?: findExactContinueButton())
+                                      ?.let { clickOrTapNode(it) }
+                                  lastActionAt = System.currentTimeMillis()
+                                  delay(2600)
+                              }
+                          } else {
+                              delay(800)
+                          }
+                          continue
+                      }
+
+                      // 2. "What kind of work do you do?" -> "Set up later" -> wait a few seconds, then DONE
+                      val setupLater = findBestNode { n ->
+                          n.isVisibleToUser &&
+                              isReasonableControlRect(boundsOf(n), screenW, screenH) &&
+                              nodeTextMatchesExact(n, "Set up later")
+                      }
+                      if (setupLater != null) {
+                          chatHomeSince = 0L
+                          clickOrTapNode(setupLater)
+                          AutomationState.log("Set up later tapped; finishing")
+                          delay(4000)
+                          stepClaudeLeaveAccount(claudePkg, acctNum)
+                          return
+                      }
+
+                      // 3. "What's your name?" -> enter 3-word prefix ONCE, verify, dismiss keyboard, tap Continue
+                      val namePrompt = findBestNode { n ->
+                          n.isVisibleToUser && (
+                              nodeTextMatchesContains(n, "What’s your name") ||
+                                  nodeTextMatchesContains(n, "What's your name") ||
+                                  nodeTextMatchesContains(n, "Enter your name")
+                              )
+                      }
+                      if (namePrompt != null && !nameEntered) {
+                          chatHomeSince = 0L
+                          val nameInput = findNameFieldNode()
+                          if (nameInput != null) {
+                              val nr = boundsOf(nameInput)
+                              tap(nr.centerX().toFloat(), nr.centerY().toFloat())
+                              delay(700)
+
+                              val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: nameInput
+                              if (writeTextExactly(focused, profileName)) {
+                                  nameEntered = true
+                                  dismissKeyboardIfOpen()
+                                  findExactContinueButton()?.let { clickOrTapNode(it) }
+                                  lastActionAt = System.currentTimeMillis()
+                                  delay(2200)
+                                  continue
+                              }
+                          }
+                      }
+
+                      // 4. "Before your first chat" -> exact "Continue" (scroll until visible, then click)
+                      if (findBestNode { n -> n.isVisibleToUser && nodeTextMatchesContains(n, "Before your first chat") } != null) {
+                          chatHomeSince = 0L
+                          var contBtn: AccessibilityNodeInfo? = null
+                          for (i in 0 until 6) {
+                              contBtn = findExactContinueButton()
+                              if (contBtn != null && boundsOf(contBtn).bottom <= screenH * 0.95f) break
+                              scrollDownSmall()
+                              delay(700)
+                          }
+                          contBtn = findExactContinueButton() ?: contBtn
+                          if (contBtn != null) {
+                              clickOrTapNode(contBtn)
+                              lastActionAt = System.currentTimeMillis()
+                              delay(2200)
+                          } else {
+                              delay(800)
+                          }
+                          continue
+                      }
+
+                      // 5. "Do more with Claude in the app" -> exact "Skip" (never "Get the app")
+                      if (findBestNode { n -> n.isVisibleToUser && nodeTextMatchesContains(n, "Do more with Claude") } != null ||
+                          findExactButton("Skip") != null
+                      ) {
+                          chatHomeSince = 0L
+                          var skipBtn = findExactButton("Skip")
+                          if (skipBtn == null || boundsOf(skipBtn).bottom > screenH * 0.90f) {
+                              scrollDownSmall()
+                              delay(700)
+                              skipBtn = findExactButton("Skip")
+                          }
+                          if (skipBtn != null) {
+                              clickOrTapNode(skipBtn)
+                              lastActionAt = System.currentTimeMillis()
+                              delay(2200)
+                              continue
+                          }
+                      }
+
+                      // 6. "Plans that grow with you" -> "Use Claude for free"
+                      val freeBtn = findExactButton("Use Claude for free")
+                      if (freeBtn != null) {
+                          chatHomeSince = 0L
+                          if (boundsOf(freeBtn).bottom > screenH * 0.90f) {
+                              scrollDownSmall()
+                              delay(700)
+                          }
+                          findExactButton("Use Claude for free")?.let { clickOrTapNode(it) }
+                          lastActionAt = System.currentTimeMillis()
+                          delay(2200)
+                          continue
+                      }
+
+                      // 7. Plain "Create account" button (no checkbox on this screen)
+                      val createBtn = findExactButton("Create account")
+                      if (createBtn != null) {
+                          chatHomeSince = 0L
+                          if (boundsOf(createBtn).bottom > screenH * 0.90f) {
+                              scrollDownSmall()
+                              delay(700)
+                          }
+                          findExactButton("Create account")?.let { clickOrTapNode(it) }
+                          lastActionAt = System.currentTimeMillis()
+                          delay(2600)
+                          continue
+                      }
+
+                      if (namePrompt == null) {
+                          val contBtn = findExactContinueButton()
+                          if (contBtn != null && contBtn.isEnabled) {
+                              chatHomeSince = 0L
+                              clickOrTapNode(contBtn)
+                              lastActionAt = System.currentTimeMillis()
+                              delay(2200)
+                              continue
+                          }
+                      }
+
+                      // 8. LAST: the chat home only counts as "finished" when NO onboarding UI is
+                      //    visible and it has stayed that way for a while. claude.ai/new sits behind
+                      //    the onboarding modals, so seeing it alone proves nothing.
+                      if (chatHomeVisible() && !onboardingVisible() &&
+                          System.currentTimeMillis() - lastActionAt > 4_000
+                      ) {
+                          if (chatHomeSince == 0L) chatHomeSince = System.currentTimeMillis()
+                          if (System.currentTimeMillis() - chatHomeSince >= 6_000) {
+                              AutomationState.log("Chat home stable, onboarding finished")
+                              delay(1000)
+                              stepClaudeLeaveAccount(claudePkg, acctNum)
+                              return
+                          }
+                      } else {
+                          chatHomeSince = 0L
+                      }
+
+                      if (System.currentTimeMillis() - lastActionAt > 6_500 && !chatHomeVisible()) {
+                          scrollDownSmall()
+                          lastActionAt = System.currentTimeMillis()
+                      }
+                      delay(800)
+                  }
+
+                  // The while(true) loop above never exits here; this line is unreachable.
+                  error("Unexpected exit from signup loop")
+              }
+
+              private fun isTermsScreen(): Boolean =
+                  findBestNode { n -> n.isVisibleToUser && nodeTextMatchesContains(n, "I agree to Anthropic") } != null ||
+                      (findExactButton("Create account") != null && allNodes().any { n ->
+                          n.isVisibleToUser && !boundsOf(n).isEmpty &&
+                              (n.isCheckable || n.className?.toString()?.contains("CheckBox", ignoreCase = true) == true)
+                      })
+
+              /** Finds the FIRST (Terms & 18+) checkbox only; never the promotional one below it. */
+              private fun findFirstTermsCheckbox(screenH: Int): AccessibilityNodeInfo? {
+                  val anchorBtn = findExactButton("Create account") ?: findExactContinueButton()
+                  val btnTop = anchorBtn?.let { boundsOf(it).top } ?: screenH
+                  val promoTop = findBestNode { n ->
+                      n.isVisibleToUser && nodeTextMatchesContains(n, "Subscribe to occasional")
+                  }?.let { boundsOf(it).top }
+                  val limit = promoTop ?: btnTop
+                  return allNodes()
+                      .filter { n ->
+                          val r = boundsOf(n)
+                          n.isVisibleToUser && !r.isEmpty &&
+                              (n.isCheckable || n.className?.toString()?.contains("CheckBox", ignoreCase = true) == true) &&
+                              r.top < limit
+                      }
+                      .minByOrNull { boundsOf(it).top }
+              }
+
+              /** Returns true ONLY once the first checkbox is confirmed checked (or blind-tapped when no node is exposed). */
+              private suspend fun ensureTermsChecked(screenW: Int, screenH: Int): Boolean {
+                  for (attempt in 1..3) {
+                      val cb = findFirstTermsCheckbox(screenH)
+                      if (cb == null) {
+                          if (termsBlindTapped) return true
+                          val agreeNode = findBestNode { n ->
+                              n.isVisibleToUser && nodeTextMatchesContains(n, "I agree to Anthropic")
+                          } ?: return true   // no terms UI at all -> nothing to tick
+                          val ar = boundsOf(agreeNode)
+                          if (ar.isEmpty) return false
+                          val cbX = (ar.left - screenW * 0.045f).coerceAtLeast(screenW * 0.09f)
+                          val cbY = ar.top + (ar.height() * 0.16f)
+                          AutomationState.log("Tapping first checkbox area at ($cbX, $cbY)...")
+                          tap(cbX, cbY)
+                          termsBlindTapped = true
+                          delay(700)
+                          return true
+                      }
+                      if (cb.isChecked) {
+                          AutomationState.log("First checkbox confirmed CHECKED")
+                          return true
+                      }
+                      AutomationState.log("Checking FIRST checkbox (Terms & 18+), attempt $attempt...")
+                      val r = boundsOf(cb)
+                      var done = false
+                      var cur: AccessibilityNodeInfo? = cb
+                      for (i in 0..2) {
+                          if (cur != null && cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                              done = true
+                              break
+                          }
+                          cur = cur?.parent
+                      }
+                      if (!done && r.centerX() in 1 until screenW && r.centerY() in 1 until screenH) {
+                          tap(r.centerX().toFloat(), r.centerY().toFloat())
+                      }
+                      delay(800)
+                  }
+                  val finalCb = findFirstTermsCheckbox(screenH)
+                  if (finalCb?.isChecked == true) return true
+                  // Keep retrying the checkbox tick rather than aborting.
+                  AutomationState.log("Terms checkbox not confirmed after 3 attempts; will keep retrying...")
+                  return false   // caller will loop back and retry ensureTermsChecked
+              }
+
+              private fun findNameFieldNode(): AccessibilityNodeInfo? {
+                  val (screenW, screenH) = screenSize()
+                  return findBestNode { n ->
+                      if (!n.isVisibleToUser) return@findBestNode false
+                      val r = boundsOf(n)
+                      if (!isReasonableControlRect(r, screenW, screenH)) return@findBestNode false
+                      val allText = combinedNodeText(n)
+                      if (allText.equals("Continue", ignoreCase = true)) return@findBestNode false
+                      val hint = n.hintText?.toString() ?: ""
+                      val txt = n.text?.toString() ?: ""
+                      hint.contains("Enter your name", ignoreCase = true) ||
+                          txt.contains("Enter your name", ignoreCase = true) ||
+                          (n.isEditable && n.className?.toString()?.contains("EditText") == true)
+                  }
+              }
+
+              private fun findExactContinueButton(): AccessibilityNodeInfo? = findExactButton("Continue")
+
+              private fun findExactButton(label: String): AccessibilityNodeInfo? {
+                  val (screenW, screenH) = screenSize()
+                  return findBestNode { n ->
+                      if (!n.isVisibleToUser) return@findBestNode false
+                      val r = boundsOf(n)
+                      isReasonableControlRect(r, screenW, screenH) &&
+                          nodeTextMatchesExact(n, label)
+                  }
+              }
+
+              // ------------------------------------------------------------------
+              // Helpers: App launch, Recents close, Keyboard, Gestures, Queries
+              // ------------------------------------------------------------------
+              private fun launchApp(pkg: String) {
+                  val intent = packageManager.getLaunchIntentForPackage(pkg)
+                      ?: error("App not installed: $pkg")
+                  intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                  startActivity(intent)
+              }
+
+              private fun launchUrlInApp(pkg: String, url: String) {
+                  val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                      setPackage(pkg)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                  startActivity(intent)
+              }
+
+              private suspend fun closeCurrentAppFromRecents() {
+                  performGlobalAction(GLOBAL_ACTION_RECENTS)
+                  delay(1050)
+                  val (w, h) = screenSize()
+                  swipe(w * 0.5f, h * 0.58f, w * 0.5f, h * 0.10f, 280L)
+                  delay(800)
+                  performGlobalAction(GLOBAL_ACTION_HOME)
+                  delay(500)
+              }
+
+              private fun isKeyboardOpen(): Boolean {
+                  return try {
+                      windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
+                  } catch (_: Throwable) {
+                      false
+                  }
+              }
+
+              private suspend fun dismissKeyboardIfOpen() {
+                  if (isKeyboardOpen()) {
+                      performGlobalAction(GLOBAL_ACTION_BACK)
+                      delay(900)
+                  }
+              }
+
+              private fun isTextVisibleOnScreen(substr: String): Boolean {
+                  return allNodes().any { n ->
+                      n.isVisibleToUser && combinedNodeText(n).contains(substr, ignoreCase = true)
+                  }
+              }
+
+              private fun copyToClipboard(text: String) {
+                  val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  cm.setPrimaryClip(ClipData.newPlainText("automator", text))
+              }
+
+              private suspend fun clickOrTapNode(node: AccessibilityNodeInfo) {
+                  val className = node.className?.toString() ?: ""
+                  val isWebOrCustom = className.contains("View") && !className.contains("TextView")
+                  if (!isWebOrCustom) {
+                      var cur: AccessibilityNodeInfo? = node
+                      for (i in 0..3) {
+                          if (cur != null && cur.isClickable) {
+                              if (cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                  return
+                              }
+                          }
+                          cur = cur?.parent
+                      }
+                  }
+                  val r = boundsOf(node)
+                  val (screenW, screenH) = screenSize()
+                  if (!r.isEmpty && r.centerX() in 1 until screenW && r.centerY() in 1 until screenH) {
+                      tap(r.centerX().toFloat(), r.centerY().toFloat())
+                  }
+              }
+
+              /**
+               * The big vertical list on screen. (Before v1.8 the SMALLEST scrollable was used, which in
+               * Profiles v4.4 is the horizontally scrolling filter chip row, so the list never moved.)
+               */
+              private fun largestScrollable(): AccessibilityNodeInfo? =
+                  allNodes()
+                      .filter { it.isScrollable && it.isVisibleToUser }
+                      .maxByOrNull { n ->
+                          val r = boundsOf(n)
+                          r.width().toLong() * r.height().toLong()
+                      }
+
+              private suspend fun scrollListDown() {
+                  val scrollable = largestScrollable()
+                  if (scrollable != null && scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+                      return
+                  }
+                  val (w, h) = screenSize()
+                  swipe(w * 0.5f, h * 0.75f, w * 0.5f, h * 0.28f, 360L)
+              }
+
+              private suspend fun scrollListUp() {
+                  val scrollable = largestScrollable()
+                  if (scrollable != null && scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) {
+                      return
+                  }
+                  val (w, h) = screenSize()
+                  swipe(w * 0.5f, h * 0.28f, w * 0.5f, h * 0.75f, 360L)
+              }
+
+              private suspend fun scrollDownSmall() {
+                  val (w, h) = screenSize()
+                  swipe(w * 0.5f, h * 0.68f, w * 0.5f, h * 0.40f, 320L)
+              }
+
+              private suspend fun pullToRefresh() {
+                  val (w, h) = screenSize()
+                  swipe(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.78f, 400L)
+              }
+
+              private fun screenSize(): Pair<Int, Int> {
+                  val dm = resources.displayMetrics
+                  return dm.widthPixels to dm.heightPixels
+              }
+
+              private fun boundsOf(n: AccessibilityNodeInfo): Rect {
+                  val r = Rect()
+                  n.getBoundsInScreen(r)
+                  return r
+              }
+
+              private fun isReasonableControlRect(r: Rect, screenW: Int, screenH: Int): Boolean {
+                  if (r.isEmpty) return false
+                  if (r.width() < 8 || r.height() < 8) return false
+                  if (r.width() > (screenW * 0.96f) && r.height() > (screenH * 0.30f)) return false
+                  if (r.centerX() <= 0 || r.centerX() >= screenW) return false
+                  if (r.centerY() <= 0 || r.centerY() >= screenH) return false
+                  return true
+              }
+
+              private fun allNodes(): List<AccessibilityNodeInfo> {
+                  val out = ArrayList<AccessibilityNodeInfo>()
+                  val roots = LinkedHashSet<AccessibilityNodeInfo>()
+                  rootInActiveWindow?.let { roots.add(it) }
+                  try {
+                      windows?.forEach { w ->
+                          if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                              w.root?.let { roots.add(it) }
+                          }
+                      }
+                  } catch (_: Throwable) {
+                  }
+                  fun walk(n: AccessibilityNodeInfo) {
+                      out.add(n)
+                      for (i in 0 until n.childCount) {
+                          n.getChild(i)?.let { walk(it) }
+                      }
+                  }
+                  roots.forEach { walk(it) }
+                  return out
+              }
+
+              private fun findBestNode(predicate: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+                  return allNodes()
+                      .filter(predicate)
+                      .minByOrNull { n ->
+                          val r = boundsOf(n)
+                          if (r.isEmpty) Int.MAX_VALUE else (r.width() * r.height())
+                      }
+              }
+
+              private suspend fun waitForBestNode(
+                  timeoutMs: Long,
+                  predicate: (AccessibilityNodeInfo) -> Boolean
+              ): AccessibilityNodeInfo? {
+                  val end = System.currentTimeMillis() + timeoutMs
+                  while (System.currentTimeMillis() < end) {
+                      val n = findBestNode(predicate)
+                      if (n != null) return n
+                      delay(400)
+                  }
+                  return null
+              }
+
+              private fun isSafeButtonOrTextNode(n: AccessibilityNodeInfo, r: Rect): Boolean {
+                  val (screenW, screenH) = screenSize()
+                  return n.isVisibleToUser && isReasonableControlRect(r, screenW, screenH)
+              }
+
+              private fun combinedNodeText(n: AccessibilityNodeInfo): String {
+                  return listOfNotNull(
+                      n.text?.toString(),
+                      n.contentDescription?.toString(),
+                      n.hintText?.toString()
+                  ).joinToString(" ")
+              }
+
+              private fun nodeTextMatchesExact(n: AccessibilityNodeInfo, target: String): Boolean {
+                  val t = n.text?.toString()?.trim() ?: ""
+                  val d = n.contentDescription?.toString()?.trim() ?: ""
+                  val h = n.hintText?.toString()?.trim() ?: ""
+                  return t.equals(target, ignoreCase = true) ||
+                      d.equals(target, ignoreCase = true) ||
+                      h.equals(target, ignoreCase = true)
+              }
+
+              private fun nodeTextMatchesContains(n: AccessibilityNodeInfo, needle: String): Boolean {
+                  val t = n.text?.toString() ?: ""
+                  val d = n.contentDescription?.toString() ?: ""
+                  val h = n.hintText?.toString() ?: ""
+                  return t.contains(needle, ignoreCase = true) ||
+                      d.contains(needle, ignoreCase = true) ||
+                      h.contains(needle, ignoreCase = true)
+              }
+
+              private suspend fun tap(x: Float, y: Float) {
+                  val path = Path().apply { moveTo(x, y) }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
+                      .build()
+                  dispatchGestureAwait(gesture)
+              }
+
+              private suspend fun longPress(x: Float, y: Float, durationMs: Long = 850L) {
+                  val path = Path().apply { moveTo(x, y) }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
+                      .build()
+                  dispatchGestureAwait(gesture)
+              }
+
+              private suspend fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+                  val path = Path().apply {
+                      moveTo(x1, y1)
+                      lineTo(x2, y2)
+                  }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
+                      .build()
+                  dispatchGestureAwait(gesture)
+              }
+
+              private suspend fun dispatchGestureAwait(gesture: GestureDescription): Boolean =
+                  suspendCancellableCoroutine { cont ->
+                      val ok = dispatchGesture(gesture, object : GestureResultCallback() {
+                          override fun onCompleted(gestureDescription: GestureDescription?) {
+                              if (cont.isActive) cont.resume(true)
+                          }
+                          override fun onCancelled(gestureDescription: GestureDescription?) {
+                              if (cont.isActive) cont.resume(false)
+                          }
+                      }, null)
+                      if (!ok && cont.isActive) cont.resume(false)
+                  }
+          }
+          EOF_FILE
+
+          cat > 'app/src/main/java/com/personal/claudeautomator/MainActivity.kt' <<'EOF_FILE'
+          package com.personal.claudeautomator
+
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.isSystemInDarkTheme
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.systemBarsPadding
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.text.KeyboardOptions
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.Button
+          import androidx.compose.material3.ButtonDefaults
+          import androidx.compose.material3.Card
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.OutlinedButton
+          import androidx.compose.material3.OutlinedTextField
+          import androidx.compose.material3.Surface
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.darkColorScheme
+          import androidx.compose.material3.lightColorScheme
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.LaunchedEffect
+          import androidx.compose.runtime.collectAsState
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.remember
+          import androidx.compose.runtime.setValue
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontFamily
+          import androidx.compose.ui.text.input.KeyboardType
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  enableEdgeToEdge()
+                  setContent {
+                      MaterialTheme(
+                          colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+                      ) {
+                          Surface(Modifier.fillMaxSize()) {
+                              AutomatorScreen()
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun AutomatorScreen() {
+              val ctx = LocalContext.current
+              val initial: AutomationConfig = remember { AutomationState.loadConfig(ctx) }
+
+              val serviceConnected by AutomationState.serviceConnected.collectAsState()
+              val isRunning by AutomationState.isRunning.collectAsState()
+              val status by AutomationState.status.collectAsState()
+              val logs by AutomationState.logs.collectAsState()
+              val nextAcct by AutomationState.nextAccount.collectAsState()
+
+              var startAccountText by remember { mutableStateOf(initial.startAccount.toString()) }
+              var countText by remember { mutableStateOf(initial.accountCount.toString()) }
+              var duckPkg by remember { mutableStateOf(initial.duckPackage) }
+              var claudePkg by remember { mutableStateOf(initial.claudePackage) }
+              var gmailPkg by remember { mutableStateOf(initial.gmailPackage) }
+              var showPackages by remember { mutableStateOf(false) }
+
+              LaunchedEffect(nextAcct) {
+                  if (!isRunning) {
+                      startAccountText = nextAcct.toString()
+                  }
+              }
+
+              Column(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .systemBarsPadding()
+                      .padding(16.dp)
+                      .verticalScroll(rememberScrollState()),
+                  verticalArrangement = Arrangement.spacedBy(12.dp)
+              ) {
+                  Text("Claude Automator v2.1", style = MaterialTheme.typography.headlineSmall)
+
+                  Card(Modifier.fillMaxWidth()) {
+                      Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                          Text(
+                              text = if (serviceConnected) {
+                                  "Accessibility Service: ENABLED"
+                              } else {
+                                  "Accessibility Service: DISABLED"
+                              },
+                              style = MaterialTheme.typography.titleMedium,
+                              color = if (serviceConnected) {
+                                  MaterialTheme.colorScheme.primary
+                              } else {
+                                  MaterialTheme.colorScheme.error
+                              }
+                          )
+                          if (!serviceConnected) {
+                              Text(
+                                  "Enable 'Claude Automator Service' in Accessibility Settings. On Android 13+, tap 3-dots in App Info -> 'Allow restricted settings' first if grayed out.",
+                                  style = MaterialTheme.typography.bodySmall
+                              )
+                              Button(
+                                  onClick = {
+                                      ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                  },
+                                  modifier = Modifier.fillMaxWidth()
+                              ) {
+                                  Text("Open Accessibility Settings")
+                              }
+                          }
+                      }
+                  }
+
+                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                      OutlinedTextField(
+                          value = startAccountText,
+                          onValueChange = { v: String -> startAccountText = v.filter { c -> c.isDigit() } },
+                          label = { Text("Start Account #") },
+                          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                          singleLine = true,
+                          modifier = Modifier.weight(1f)
+                      )
+                      OutlinedTextField(
+                          value = countText,
+                          onValueChange = { v: String -> countText = v.filter { c -> c.isDigit() } },
+                          label = { Text("How many") },
+                          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                          singleLine = true,
+                          modifier = Modifier.weight(1f)
+                      )
+                  }
+
+                  OutlinedButton(
+                      onClick = { showPackages = !showPackages },
+                      modifier = Modifier.fillMaxWidth()
+                  ) {
+                      Text(if (showPackages) "Hide Package Names" else "Configure Package Names")
+                  }
+
+                  if (showPackages) {
+                      OutlinedTextField(
+                          value = duckPkg,
+                          onValueChange = { v: String -> duckPkg = v.trim() },
+                          label = { Text("DuckDuckGo Package") },
+                          singleLine = true,
+                          modifier = Modifier.fillMaxWidth()
+                      )
+                      OutlinedTextField(
+                          value = claudePkg,
+                          onValueChange = { v: String -> claudePkg = v.trim() },
+                          label = { Text("Claude Profiles Package") },
+                          singleLine = true,
+                          modifier = Modifier.fillMaxWidth()
+                      )
+                      OutlinedTextField(
+                          value = gmailPkg,
+                          onValueChange = { v: String -> gmailPkg = v.trim() },
+                          label = { Text("Gmail Package") },
+                          singleLine = true,
+                          modifier = Modifier.fillMaxWidth()
+                      )
+                  }
+
+                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                      Button(
+                          enabled = serviceConnected && !isRunning,
+                          onClick = {
+                              val cfg = AutomationConfig(
+                                  startAccount = startAccountText.toIntOrNull()?.coerceAtLeast(1) ?: 27,
+                                  accountCount = countText.toIntOrNull()?.coerceAtLeast(1) ?: 1,
+                                  duckPackage = duckPkg.ifBlank { "com.duckduckgo.mobile.android" },
+                                  claudePackage = claudePkg.ifBlank { "com.personal.claudeprofiles" },
+                                  gmailPackage = gmailPkg.ifBlank { AutomationState.detectGmailPackage(ctx) }
+                              )
+                              AutomationState.serviceInstance?.startAutomation(cfg)
+                          },
+                          modifier = Modifier.weight(1f)
+                      ) {
+                          Text("Start Automation")
+                      }
+
+                      Button(
+                          enabled = isRunning,
+                          colors = ButtonDefaults.buttonColors(
+                              containerColor = MaterialTheme.colorScheme.error
+                          ),
+                          onClick = {
+                              AutomationState.serviceInstance?.stopAutomation("Stopped from app")
+                          },
+                          modifier = Modifier.weight(1f)
+                      ) {
+                          Text("Stop")
+                      }
+                  }
+
+                  Text("Status: $status", style = MaterialTheme.typography.titleSmall)
+
+                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                      Text("Logs", style = MaterialTheme.typography.titleSmall)
+                      OutlinedButton(onClick = { AutomationState.clearLogs() }) {
+                          Text("Clear")
+                      }
+                  }
+
+                  LazyColumn(
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .height(220.dp)
+                          .background(MaterialTheme.colorScheme.surfaceVariant)
+                          .padding(8.dp)
+                  ) {
+                      items(logs) { line ->
+                          Text(
+                              text = line,
+                              fontFamily = FontFamily.Monospace,
+                              fontSize = 11.sp
+                          )
+                      }
+                  }
+                  Spacer(Modifier.height(12.dp))
+              }
+          }
+          EOF_FILE
+
+          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > release.keystore
+          else
+            keytool -genkeypair -v \
+              -keystore release.keystore \
+              -storepass claudeautomator \
+              -keypass claudeautomator \
+              -alias key \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=ClaudeAutomator,O=Personal,C=US"
+          fi
+
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      - name: Build release APK
+        working-directory: ${{ runner.temp }}/proj
+        run: gradle --no-daemon --console=plain :app:assembleRelease
+
+      - name: Verify signature
+        run: |
+          APK="$RUNNER_TEMP/proj/app/build/outputs/apk/release/app-release.apk"
+          ls -l "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK"
+          mkdir -p dist
+          cp "$APK" dist/ClaudeAutomator.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClaudeAutomator-apk
+          path: dist/ClaudeAutomator.apk
+
+      - name: Publish release (direct .apk download)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: automator-v2.1-build-${{ github.run_number }}
+          name: Claude Automator v2.1 (build ${{ github.run_number }})
+          files: dist/ClaudeAutomator.apk
