@@ -1,0 +1,998 @@
+name: Build Files APK
+# Put this file at .github/workflows/build-files-app.yml in an empty GitHub repo,
+# push, then open Actions > Build Files APK > Artifacts to download the APK.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Android SDK 35
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Restore signing key (keeps updates installable)
+        uses: actions/cache@v4
+        with:
+          path: ci.jks
+          key: files-app-keystore-v1
+
+      - name: Generate project
+        run: |
+          [ -f ci.jks ] || keytool -genkeypair -keystore ci.jks -storepass android -keypass android -alias k -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=Files"
+          J=app/src/main/java/dev/myfiles
+          D=app/src/main/res/drawable
+          mkdir -p $J $D app/src/main/assets/fonts app/src/main/res/values app/src/main/res/values-night app/src/main/res/mipmap-anydpi
+
+          # ---------- fonts: Young Serif + Bricolage Grotesque ----------
+          curl -fL --retry 3 -o app/src/main/assets/fonts/young.ttf "https://github.com/google/fonts/raw/main/ofl/youngserif/YoungSerif-Regular.ttf"
+          curl -fL --retry 3 -o app/src/main/assets/fonts/bricolage.ttf "https://github.com/google/fonts/raw/main/ofl/bricolagegrotesque/BricolageGrotesque%5Bopsz%2Cwdth%2Cwght%5D.ttf"
+
+          # ---------- gradle ----------
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'Files'
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.7.3' apply false
+            id 'org.jetbrains.kotlin.android' version '2.0.21' apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.nonTransitiveRClass=true
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+            namespace 'dev.myfiles'
+            compileSdk 35
+            defaultConfig { applicationId 'dev.myfiles.go'; minSdk 35; targetSdk 35; versionCode 1; versionName '1.0' }
+            signingConfigs { ci { storeFile file('../ci.jks'); storePassword 'android'; keyAlias 'k'; keyPassword 'android' } }
+            buildTypes { release {
+              minifyEnabled true
+              shrinkResources true
+              signingConfig signingConfigs.ci
+              proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
+            } }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = '17' }
+            lint { abortOnError false; checkReleaseBuilds false }
+          }
+          EOF
+
+          # ---------- manifest ----------
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+            <application android:label="Files" android:icon="@mipmap/ic_launcher" android:theme="@style/A"
+              android:enableOnBackInvokedCallback="true" android:supportsRtl="true" android:allowBackup="false">
+              <activity android:name=".Main" android:exported="true" android:label="Files" android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+                <intent-filter>
+                  <action android:name="android.intent.action.GET_CONTENT"/>
+                  <action android:name="android.intent.action.OPEN_DOCUMENT"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                  <category android:name="android.intent.category.OPENABLE"/>
+                  <data android:mimeType="*/*"/>
+                </intent-filter>
+                <intent-filter>
+                  <action android:name="android.intent.action.PICK"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                  <data android:mimeType="*/*"/>
+                </intent-filter>
+              </activity>
+              <provider android:name=".Share" android:authorities="dev.myfiles.go.share" android:exported="false" android:grantUriPermissions="true"/>
+              <service android:name=".FmTile" android:exported="true" android:label="Files" android:icon="@drawable/ic_folder"
+                android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+                <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE"/></intent-filter>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          # ---------- resources ----------
+          cat > app/src/main/res/values/colors.xml <<'EOF'
+          <resources><color name="bg">#FFFFF9F1</color><color name="ic_bg">#FF5B3EF0</color></resources>
+          EOF
+          cat > app/src/main/res/values-night/colors.xml <<'EOF'
+          <resources><color name="bg">#FF05060D</color><color name="ic_bg">#FF5B3EF0</color></resources>
+          EOF
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <resources>
+            <style name="A" parent="android:Theme.DeviceDefault.DayNight">
+              <item name="android:windowNoTitle">true</item>
+              <item name="android:windowActionBar">false</item>
+              <item name="android:windowBackground">@color/bg</item>
+              <item name="android:windowSplashScreenBackground">@color/bg</item>
+              <item name="android:enforceNavigationBarContrast">false</item>
+              <item name="android:enforceStatusBarContrast">false</item>
+            </style>
+          </resources>
+          EOF
+          cat > app/src/main/res/mipmap-anydpi/ic_launcher.xml <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@color/ic_bg"/>
+            <foreground android:drawable="@drawable/ic_fg"/>
+          </adaptive-icon>
+          EOF
+          cat > $D/ic_fg.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#FFFFFFFF" android:pathData="M30,42 a4,4 0 0 1 4,-4 h12 l5,6 h23 a4,4 0 0 1 4,4 v22 a4,4 0 0 1 -4,4 H34 a4,4 0 0 1 -4,-4 Z"/>
+          </vector>
+          EOF
+
+          # ---------- custom SVG-path icons (stroke vectors, tinted at runtime) ----------
+          ic(){ printf '<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:pathData="%s" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round"/></vector>' "$2" > $D/$1.xml; }
+          ic ic_folder  "M3,7 a2,2 0 0 1 2,-2 h4 l2,2.5 h8 a2,2 0 0 1 2,2 v8 a2,2 0 0 1 -2,2 H5 a2,2 0 0 1 -2,-2 Z"
+          ic ic_file    "M6,3 h8 l5,5 v11 a2,2 0 0 1 -2,2 H6 a2,2 0 0 1 -2,-2 V5 a2,2 0 0 1 2,-2 Z M14,3 v5 h5 M8,13 h8 M8,17 h5"
+          ic ic_search  "M4,11 a7,7 0 1 0 14,0 a7,7 0 1 0 -14,0 M16,16 L21,21"
+          ic ic_back    "M15,5 L8,12 L15,19"
+          ic ic_check   "M5,12.5 L10,17.5 L19,7"
+          ic ic_close   "M6,6 L18,18 M18,6 L6,18"
+          ic ic_more    "M12,5 v0.1 M12,12 v0.1 M12,19 v0.1"
+          ic ic_image   "M4,5 h16 a1,1 0 0 1 1,1 v12 a1,1 0 0 1 -1,1 H4 a1,1 0 0 1 -1,-1 V6 a1,1 0 0 1 1,-1 Z M3,17 L9,11 L14,16 L16,14 L21,19"
+          ic ic_video   "M4,6 h11 a1,1 0 0 1 1,1 v10 a1,1 0 0 1 -1,1 H4 a1,1 0 0 1 -1,-1 V7 a1,1 0 0 1 1,-1 Z M16,10 L21,7 V17 L16,14"
+          ic ic_audio   "M9,18 V5 L19,3 V16 M9,18 a3,3 0 1 1 -6,0 a3,3 0 0 1 6,0 M19,16 a3,3 0 1 1 -6,0 a3,3 0 0 1 6,0"
+          ic ic_archive "M4,4 h16 v4 H4 Z M5,8 v11 a1,1 0 0 0 1,1 h12 a1,1 0 0 0 1,-1 V8 M10,12 h4"
+          ic ic_apk     "M7,9 h10 v8 a2,2 0 0 1 -2,2 H9 a2,2 0 0 1 -2,-2 Z M7,9 a5,5 0 0 1 10,0 M9,5 L8,3 M15,5 L16,3"
+          ic ic_copy    "M9,9 h10 a1,1 0 0 1 1,1 v10 a1,1 0 0 1 -1,1 H9 a1,1 0 0 1 -1,-1 V10 a1,1 0 0 1 1,-1 Z M5,15 V5 a1,1 0 0 1 1,-1 h10"
+          ic ic_move    "M4,12 h14 M13,6 L19,12 L13,18"
+          ic ic_trash   "M4,7 h16 M9,7 V4 h6 v3 M6,7 l1,13 h10 l1,-13 M10,11 v6 M14,11 v6"
+          ic ic_plus    "M12,5 v14 M5,12 h14"
+          ic ic_sort    "M4,7 h16 M7,12 h10 M10,17 h4"
+          ic ic_edit    "M4,20 h4 L19,9 l-4,-4 L4,16 Z"
+          ic ic_tile    "M3,7 a2,2 0 0 1 2,-2 h4 l2,2.5 h8 a2,2 0 0 1 2,2 v8 a2,2 0 0 1 -2,2 H5 a2,2 0 0 1 -2,-2 Z"
+          ic ic_pin     "M12,3 L14,9 L20,10 L15,14 L17,20 L12,16.5 L7,20 L9,14 L4,10 L10,9 Z"
+          ic ic_info    "M3,12 a9,9 0 1 0 18,0 a9,9 0 1 0 -18,0 M12,11 v6 M12,7.5 v0.1"
+
+          # ---------- Kotlin: gradient-blob background ----------
+          cat > $J/Blob.kt <<'EOF'
+          package dev.myfiles
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.CornerPathEffect
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.Rect
+          import android.view.View
+          import java.util.Random
+
+          /** Draw random blobs from darkest to brightest (swapped in light mode), then blur them into nothing. */
+          class BlobView(c: Context, dark: Boolean) : View(c) {
+              private val bmp: Bitmap
+              private val pt = Paint(Paint.FILTER_BITMAP_FLAG)
+              private val dst = Rect()
+
+              init {
+                  val w = 72; val h = 144
+                  val seq = if (dark) intArrayOf(
+                      0xFF05060D.toInt(), 0xFF0B1F3F.toInt(), 0xFF1F1A5E.toInt(),
+                      0xFF5B2A9A.toInt(), 0xFFB23A8E.toInt(), 0xFFFF7A59.toInt())
+                  else intArrayOf(
+                      0xFFFFF9F1.toInt(), 0xFFFFE5D0.toInt(), 0xFFFFCDE0.toInt(),
+                      0xFFDCCBFF.toInt(), 0xFFC4E3FF.toInt(), 0xFFBDF0DC.toInt())
+                  val bm = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                  val cv = Canvas(bm)
+                  val rnd = Random(System.nanoTime())
+                  val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                  cv.drawColor(seq[0])
+                  for (k in 1 until seq.size) {
+                      repeat(if (k < 3) 3 else 2) {
+                          val cx = rnd.nextFloat() * w
+                          val cy = rnd.nextFloat() * h
+                          val r = w * (0.62f - 0.07f * k) * (0.75f + rnd.nextFloat() * 0.6f)
+                          val ph = Path()
+                          val pts = 8
+                          for (j in 0 until pts) {
+                              val a = j * 2 * Math.PI / pts + rnd.nextFloat()
+                              val rr = r * (0.65f + rnd.nextFloat() * 0.45f)
+                              val x = (cx + Math.cos(a) * rr).toFloat()
+                              val y = (cy + Math.sin(a) * rr * 1.3f).toFloat()
+                              if (j == 0) ph.moveTo(x, y) else ph.lineTo(x, y)
+                          }
+                          ph.close()
+                          p.color = seq[k]
+                          p.pathEffect = CornerPathEffect(r * 0.6f)
+                          cv.drawPath(ph, p)
+                      }
+                  }
+                  val px = IntArray(w * h)
+                  bm.getPixels(px, 0, w, 0, 0, w, h)
+                  val tmp = IntArray(px.size)
+                  repeat(3) { pass(px, tmp, w, h, 12, true); pass(tmp, px, w, h, 12, false) }
+                  bm.setPixels(px, 0, w, 0, 0, w, h)
+                  bmp = bm
+              }
+
+              private fun pass(src: IntArray, out: IntArray, w: Int, h: Int, r: Int, hor: Boolean) {
+                  val len = if (hor) w else h
+                  val lines = if (hor) h else w
+                  val d = 2 * r + 1
+                  for (l in 0 until lines) {
+                      fun at(k: Int): Int { val kk = k.coerceIn(0, len - 1); return if (hor) src[l * w + kk] else src[kk * w + l] }
+                      var sr = 0; var sg = 0; var sb = 0
+                      for (k in -r..r) { val p = at(k); sr += (p shr 16) and 255; sg += (p shr 8) and 255; sb += p and 255 }
+                      for (k in 0 until len) {
+                          val o = (0xFF shl 24) or ((sr / d) shl 16) or ((sg / d) shl 8) or (sb / d)
+                          if (hor) out[l * w + k] = o else out[k * w + l] = o
+                          val a = at(k - r); val b = at(k + r + 1)
+                          sr += ((b shr 16) and 255) - ((a shr 16) and 255)
+                          sg += ((b shr 8) and 255) - ((a shr 8) and 255)
+                          sb += (b and 255) - (a and 255)
+                      }
+                  }
+              }
+
+              override fun onDraw(c: Canvas) {
+                  dst.set(0, 0, width, height)
+                  c.drawBitmap(bmp, null, dst, pt)
+              }
+          }
+          EOF
+
+          # ---------- Kotlin: content provider (hands picked files to other apps) ----------
+          cat > $J/Share.kt <<'EOF'
+          package dev.myfiles
+
+          import android.content.ContentProvider
+          import android.content.ContentValues
+          import android.database.Cursor
+          import android.database.MatrixCursor
+          import android.net.Uri
+          import android.os.ParcelFileDescriptor
+          import android.provider.OpenableColumns
+          import android.webkit.MimeTypeMap
+          import java.io.File
+
+          class Share : ContentProvider() {
+              override fun onCreate() = true
+              override fun query(u: Uri, p: Array<String>?, s: String?, a: Array<String>?, o: String?): Cursor {
+                  val f = File(u.path!!)
+                  val cols = p ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+                  val c = MatrixCursor(cols)
+                  c.addRow(Array<Any?>(cols.size) {
+                      when (cols[it]) { OpenableColumns.DISPLAY_NAME -> f.name; OpenableColumns.SIZE -> f.length(); else -> null }
+                  })
+                  return c
+              }
+              override fun getType(u: Uri): String =
+                  MimeTypeMap.getSingleton().getMimeTypeFromExtension(File(u.path!!).extension.lowercase()) ?: "application/octet-stream"
+              override fun openFile(u: Uri, m: String): ParcelFileDescriptor =
+                  ParcelFileDescriptor.open(File(u.path!!), ParcelFileDescriptor.MODE_READ_ONLY)
+              override fun insert(u: Uri, v: ContentValues?): Uri? = null
+              override fun delete(u: Uri, s: String?, a: Array<String>?) = 0
+              override fun update(u: Uri, v: ContentValues?, s: String?, a: Array<String>?) = 0
+          }
+          EOF
+
+          # ---------- Kotlin: quick settings tile ----------
+          cat > $J/FmTile.kt <<'EOF'
+          package dev.myfiles
+
+          import android.app.PendingIntent
+          import android.content.Intent
+          import android.graphics.drawable.Icon
+          import android.service.quicksettings.Tile
+          import android.service.quicksettings.TileService
+
+          class FmTile : TileService() {
+              override fun onStartListening() {
+                  qsTile?.apply {
+                      state = Tile.STATE_INACTIVE
+                      label = "Files"
+                      icon = Icon.createWithResource(this@FmTile, R.drawable.ic_folder)
+                      updateTile()
+                  }
+              }
+              override fun onClick() {
+                  val i = Intent(this, Main::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  startActivityAndCollapse(PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE))
+              }
+          }
+          EOF
+
+          # ---------- Kotlin: the app ----------
+          cat > $J/Main.kt <<'EOF'
+          package dev.myfiles
+
+          import android.app.Activity
+          import android.app.Dialog
+          import android.app.StatusBarManager
+          import android.content.ClipData
+          import android.content.ComponentName
+          import android.content.Intent
+          import android.content.res.Configuration
+          import android.graphics.Typeface
+          import android.graphics.drawable.ColorDrawable
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.Icon
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.provider.Settings
+          import android.text.Editable
+          import android.text.InputType
+          import android.text.TextUtils
+          import android.text.TextWatcher
+          import android.text.format.Formatter
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.Window
+          import android.view.WindowInsets
+          import android.view.WindowInsetsController
+          import android.view.WindowManager
+          import android.view.inputmethod.EditorInfo
+          import android.view.inputmethod.InputMethodManager
+          import android.webkit.MimeTypeMap
+          import android.widget.BaseAdapter
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import android.widget.Toast
+          import android.window.OnBackInvokedDispatcher
+          import java.io.File
+          import java.nio.file.FileVisitResult
+          import java.nio.file.Files
+          import java.nio.file.SimpleFileVisitor
+          import java.nio.file.attribute.BasicFileAttributes
+          import java.text.SimpleDateFormat
+          import java.util.Arrays
+          import java.util.Date
+          import java.util.Locale
+          import java.util.concurrent.Executors
+
+          const val MP = -1
+          const val WC = -2
+
+          object T {
+              var dark = false
+              var head: Typeface = Typeface.SERIF
+              var body: Typeface = Typeface.DEFAULT_BOLD
+              val txt get() = if (dark) 0xFFF4F0FF.toInt() else 0xFF1C1633.toInt()
+              val sub get() = if (dark) 0xFFAAA3CC.toInt() else 0xFF625B80.toInt()
+              val acc get() = if (dark) 0xFFB8A5FF.toInt() else 0xFF5B3EF0.toInt()
+              val onAcc get() = if (dark) 0xFF1A1233.toInt() else 0xFFFFFFFF.toInt()
+              val card get() = if (dark) 0x1FFFFFFF else 0x99FFFFFF.toInt()
+              val line get() = if (dark) 0x26FFFFFF else 0x1A1C1633
+              val sheet get() = if (dark) 0xFF1B1730.toInt() else 0xFFFFFBF6.toInt()
+          }
+
+          class Row(val p: String, val n: String, val dir: Boolean, val size: Long, val t: Long, val sub: String?)
+          val NONE = Row("", "", false, 0, 0, null)
+
+          class LA { var a = LongArray(4096); var n = 0
+              fun add(v: Long) { if (n == a.size) a = a.copyOf(n * 2); a[n++] = v } }
+
+          class Idx(val p: Array<String>, val t: LongArray, val s: LongArray, val blob: String, val off: IntArray, val recent: IntArray)
+
+          val CICON = intArrayOf(R.drawable.ic_file, R.drawable.ic_image, R.drawable.ic_video, R.drawable.ic_audio, R.drawable.ic_file, R.drawable.ic_archive, R.drawable.ic_apk)
+          val CCOL = intArrayOf(0xFF9AA3C7.toInt(), 0xFFFF6B9A.toInt(), 0xFFFF7A59.toInt(), 0xFF3FD0C0.toInt(), 0xFF6EA8FF.toInt(), 0xFFC59BFF.toInt(), 0xFF6FD67F.toInt())
+
+          fun cat(n: String): Int = when (n.substringAfterLast('.', "").lowercase()) {
+              "jpg", "jpeg", "png", "gif", "webp", "heic", "bmp", "svg" -> 1
+              "mp4", "mkv", "webm", "3gp", "avi", "mov" -> 2
+              "mp3", "m4a", "wav", "ogg", "opus", "aac", "flac" -> 3
+              "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "odt", "rtf", "md" -> 4
+              "zip", "rar", "7z", "tar", "gz" -> 5
+              "apk", "xapk", "apks" -> 6
+              else -> 0
+          }
+
+          /** Walks the whole internal storage once. Everything is indexed; only /Android contents are kept out of Recent. */
+          fun scan(root: File, prog: (Int) -> Unit): Idx {
+              val ps = ArrayList<String>(); val ts = LA(); val ss = LA()
+              val rp = root.path; val ap = "$rp/Android/"
+              Files.walkFileTree(root.toPath(), object : SimpleFileVisitor<java.nio.file.Path>() {
+                  private fun add(f: java.nio.file.Path, a: BasicFileAttributes) {
+                      ps.add(f.toString()); ts.add(a.lastModifiedTime().toMillis()); ss.add(if (a.isDirectory) -1L else a.size())
+                      if (ps.size % 4000 == 0) prog(ps.size)
+                  }
+                  override fun preVisitDirectory(d: java.nio.file.Path, a: BasicFileAttributes): FileVisitResult {
+                      if (d.toString() != rp) add(d, a); return FileVisitResult.CONTINUE
+                  }
+                  override fun visitFile(f: java.nio.file.Path, a: BasicFileAttributes): FileVisitResult {
+                      add(f, a); return FileVisitResult.CONTINUE
+                  }
+                  override fun visitFileFailed(f: java.nio.file.Path, e: java.io.IOException): FileVisitResult = FileVisitResult.CONTINUE
+              })
+              val n = ps.size
+              val off = IntArray(n + 1); val sb = StringBuilder(n * 24); val keys = LongArray(n); var m = 0
+              for (i in 0 until n) {
+                  val p = ps[i]
+                  off[i] = sb.length
+                  sb.append(p.substring(p.lastIndexOf('/') + 1).lowercase()).append('\n')
+                  if (ss.a[i] >= 0 && !p.startsWith(ap) && i < 0x1FFFFF) keys[m++] = (ts.a[i] shl 21) or i.toLong()
+              }
+              off[n] = sb.length
+              val k = keys.copyOf(m); k.sort()
+              val recent = IntArray(m) { (k[m - 1 - it] and 0x1FFFFF).toInt() }
+              return Idx(ps.toTypedArray(), ts.a.copyOf(n), ss.a.copyOf(n), sb.toString(), off, recent)
+          }
+
+          /** Substring search over one big lowercase blob: a single indexOf sweep, no per-file work. */
+          fun findIn(x: Idx, q: String, stop: () -> Boolean): IntArray? {
+              val tk = q.lowercase().split(' ').filter { it.isNotEmpty() }
+              if (tk.isEmpty()) return IntArray(0)
+              val key = tk.maxByOrNull { it.length }!!
+              val hits = ArrayList<Int>(); var from = 0; val n = x.p.size
+              while (from < x.blob.length && hits.size < 6000) {
+                  val pos = x.blob.indexOf(key, from)
+                  if (pos < 0) break
+                  var i = Arrays.binarySearch(x.off, 0, n, pos)
+                  if (i < 0) i = -i - 2
+                  val e = x.off[i + 1] - 1
+                  if (pos + key.length <= e) {
+                      val nm = x.blob.substring(x.off[i], e)
+                      if (tk.all { nm.contains(it) }) hits.add(i * 2 + (if (nm.startsWith(tk[0])) 1 else 0))
+                  }
+                  from = x.off[i + 1]
+                  if ((hits.size and 63) == 0 && stop()) return null
+              }
+              val arr = hits.sortedWith(compareByDescending<Int> { it and 1 }.thenByDescending { x.t[it shr 1] })
+              return IntArray(arr.size) { arr[it] shr 1 }
+          }
+
+          class Main : Activity() {
+              private val ui = Handler(Looper.getMainLooper())
+              private val bg = Executors.newSingleThreadExecutor()
+              private val sx = Executors.newSingleThreadExecutor()
+              private val io = Executors.newSingleThreadExecutor()
+              private val root: File = Environment.getExternalStorageDirectory()
+              private var ix: Idx? = null
+              private var scanning = false
+              private var again = false
+              private var scanAt = 0L
+              private var tab = 0
+              private var cur: File = root
+              private var sortBy = 0
+              private val sel = LinkedHashSet<String>()
+              private var clip = ArrayList<String>()
+              private var clipMove = false
+              private var pick = false
+              private var multi = false
+              private var mimes = listOf<String>()
+              @Volatile private var qv = 0
+              private var query = ""
+              private val df = SimpleDateFormat("d MMM yyyy, h:mm a", Locale.getDefault())
+              private lateinit var ad: Ad
+              private lateinit var list: ListView
+              private lateinit var emptyTv: TextView
+              private lateinit var ttl: TextView
+              private lateinit var subTv: TextView
+              private lateinit var searchEt: EditText
+              private lateinit var clearB: View
+              private lateinit var upB: View
+              private lateinit var bar: LinearLayout
+              private lateinit var perm: View
+              private val tabs = arrayOfNulls<TextView>(2)
+
+              // ---------- tiny view toolkit ----------
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun lp(w: Int, h: Int, wt: Float = 0f) = LinearLayout.LayoutParams(w, h, wt)
+              private fun tv(t: CharSequence, sp: Float, c: Int = T.txt, h: Boolean = false) = TextView(this).apply {
+                  text = t; setTextSize(TypedValue.COMPLEX_UNIT_SP, sp); setTextColor(c)
+                  typeface = if (h) T.head else T.body; includeFontPadding = false
+              }
+              private fun shape(c: Int, r: Int, s: Int = 0, sc: Int = 0) = GradientDrawable().apply {
+                  setColor(c); cornerRadius = dp(r).toFloat(); if (s > 0) setStroke(dp(s), sc)
+              }
+              private fun ico(r: Int, c: Int = T.txt, s: Int = 22) = ImageView(this).apply {
+                  setImageResource(r); setColorFilter(c); layoutParams = LinearLayout.LayoutParams(dp(s), dp(s))
+              }
+              private fun ibtn(r: Int, c: Int = T.txt, withBg: Boolean = true, f: () -> Unit) = FrameLayout(this).apply {
+                  layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+                  if (withBg) background = shape(T.card, 22)
+                  addView(ico(r, c).apply { layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER) })
+                  setOnClickListener { f() }
+              }
+              private fun pill(t: String, f: () -> Unit) = tv(t, 15f, T.onAcc).apply {
+                  background = shape(T.acc, 22); setPadding(dp(20), dp(12), dp(20), dp(12)); setOnClickListener { f() }
+              }
+              private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
+              private fun a(ic: Int, l: String, f: () -> Unit) = Triple(ic, l, f)
+              private fun hideKb() { getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(searchEt.windowToken, 0) }
+
+              private fun sheet(t: String, items: List<Triple<Int, String, () -> Unit>>, body: View? = null, note: String? = null) {
+                  val d = Dialog(this); d.requestWindowFeature(Window.FEATURE_NO_TITLE)
+                  val r = dp(28).toFloat()
+                  val c = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(22), dp(22), dp(30))
+                      background = GradientDrawable().apply { setColor(T.sheet); cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f) }
+                  }
+                  c.addView(tv(t, 22f, h = true))
+                  note?.let { c.addView(tv(it, 14f, T.sub).apply { setPadding(0, dp(8), 0, 0); setLineSpacing(0f, 1.15f) }) }
+                  body?.let { c.addView(it, lp(MP, WC).apply { topMargin = dp(14) }) }
+                  for ((i, l, f) in items) {
+                      val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(14), 0, dp(2)) }
+                      row.addView(ico(i, T.acc))
+                      row.addView(tv(l, 17f).apply { setPadding(dp(14), 0, 0, 0) })
+                      row.setOnClickListener { d.dismiss(); f() }
+                      c.addView(row)
+                  }
+                  d.setContentView(c)
+                  d.window?.apply {
+                      setBackgroundDrawable(ColorDrawable(0)); setGravity(Gravity.BOTTOM); setLayout(MP, WC)
+                      setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN)
+                  }
+                  d.show()
+              }
+
+              private fun askText(t: String, init: String, ok: (String) -> Unit) {
+                  val et = EditText(this).apply {
+                      setText(init); setTextColor(T.txt); typeface = T.body; isSingleLine = true
+                      background = shape(T.card, 16, 1, T.line); setPadding(dp(16), dp(12), dp(16), dp(12))
+                  }
+                  sheet(t, listOf(a(R.drawable.ic_check, "OK", { val s = et.text.toString().trim(); if (s.isNotEmpty()) ok(s) })), et)
+              }
+
+              // ---------- lifecycle ----------
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  T.dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                  T.head = try { Typeface.createFromAsset(assets, "fonts/young.ttf") } catch (e: Exception) { Typeface.SERIF }
+                  T.body = try {
+                      Typeface.Builder(assets, "fonts/bricolage.ttf").setFontVariationSettings("'wght' 700, 'opsz' 14, 'wdth' 100").build()
+                          ?: Typeface.DEFAULT_BOLD
+                  } catch (e: Exception) { Typeface.DEFAULT_BOLD }
+                  val act = intent.action
+                  pick = act == Intent.ACTION_GET_CONTENT || act == Intent.ACTION_OPEN_DOCUMENT || act == Intent.ACTION_PICK
+                  multi = intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
+                  mimes = intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)?.toList() ?: listOfNotNull(intent.type)
+                  buildUi()
+                  val m = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                  window.insetsController?.setSystemBarsAppearance(if (T.dark) 0 else m, m)
+                  onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) { back() }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val ok = Environment.isExternalStorageManager()
+                  perm.visibility = if (ok) View.GONE else View.VISIBLE
+                  if (!ok) return
+                  if (ix == null) startScan() else if (SystemClock.elapsedRealtime() - scanAt > 30000) startScan()
+              }
+
+              private fun back() {
+                  when {
+                      query.isNotEmpty() || searchEt.hasFocus() -> { searchEt.setText(""); searchEt.clearFocus(); hideKb() }
+                      sel.isNotEmpty() -> { sel.clear(); refreshSel() }
+                      tab == 1 && cur != root -> up()
+                      tab == 1 -> setTab(0)
+                      else -> { if (pick) setResult(RESULT_CANCELED); finish() }
+                  }
+              }
+
+              // ---------- UI ----------
+              private fun buildUi() {
+                  val fr = FrameLayout(this)
+                  fr.addView(BlobView(this, T.dark))
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  fr.addView(col, FrameLayout.LayoutParams(MP, MP))
+                  fr.setOnApplyWindowInsetsListener { _, i ->
+                      val s = i.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
+                      col.setPadding(s.left, s.top, s.right, s.bottom); i
+                  }
+                  val hd = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(18), dp(14), dp(14), dp(8)) }
+                  upB = ibtn(R.drawable.ic_back) { up() }.apply { visibility = View.GONE }
+                  (upB.layoutParams as LinearLayout.LayoutParams).rightMargin = dp(10)
+                  hd.addView(upB)
+                  val tc = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  ttl = tv(if (pick) "Choose files" else "Files", 32f, h = true)
+                  subTv = tv("", 12f, T.sub).apply { setPadding(0, dp(5), 0, 0); isSingleLine = true; ellipsize = TextUtils.TruncateAt.START }
+                  tc.addView(ttl); tc.addView(subTv)
+                  hd.addView(tc, lp(0, WC, 1f))
+                  hd.addView(ibtn(R.drawable.ic_more) { showMenu() })
+                  col.addView(hd)
+
+                  val sb = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL; background = shape(T.card, 25, 1, T.line); setPadding(dp(16), 0, dp(6), 0)
+                  }
+                  sb.addView(ico(R.drawable.ic_search, T.sub))
+                  searchEt = EditText(this).apply {
+                      background = null; hint = "Search every file & folder"; setHintTextColor(T.sub); setTextColor(T.txt)
+                      typeface = T.body; setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f); isSingleLine = true
+                      imeOptions = EditorInfo.IME_ACTION_SEARCH; setPadding(dp(12), 0, dp(8), 0)
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                      setOnEditorActionListener { _, _, _ -> hideKb(); true }
+                      addTextChangedListener(object : TextWatcher {
+                          override fun afterTextChanged(s: Editable?) { onQuery(s.toString()) }
+                          override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                          override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                      })
+                  }
+                  clearB = ibtn(R.drawable.ic_close, T.sub, false) { searchEt.setText("") }.apply { visibility = View.GONE }
+                  sb.addView(searchEt, lp(0, dp(50), 1f)); sb.addView(clearB)
+                  col.addView(sb, lp(MP, dp(50)).apply { setMargins(dp(16), dp(6), dp(16), dp(10)) })
+
+                  val tb = LinearLayout(this).apply { background = shape(T.card, 22, 1, T.line); setPadding(dp(4), dp(4), dp(4), dp(4)) }
+                  for (i in 0..1) {
+                      val t = tv(if (i == 0) "Recent" else "Browse", 15f).apply {
+                          gravity = Gravity.CENTER; setOnClickListener { searchEt.setText(""); setTab(i); list.setSelection(0) }
+                      }
+                      tabs[i] = t; tb.addView(t, lp(0, dp(38), 1f))
+                  }
+                  col.addView(tb, lp(MP, WC).apply { setMargins(dp(16), 0, dp(16), dp(6)) })
+
+                  val fl = FrameLayout(this)
+                  ad = Ad()
+                  list = ListView(this).apply {
+                      adapter = ad; divider = null; dividerHeight = 0; selector = ColorDrawable(0)
+                      overScrollMode = View.OVER_SCROLL_NEVER; clipToPadding = false; setPadding(0, dp(4), 0, dp(100))
+                      isVerticalScrollBarEnabled = false
+                      setOnItemClickListener { _, _, i, _ -> tap(ad.g(i)) }
+                      setOnItemLongClickListener { _, _, i, _ -> hold(ad.g(i)); true }
+                  }
+                  emptyTv = tv("", 16f, T.sub).apply { gravity = Gravity.CENTER; visibility = View.GONE; setPadding(dp(32), 0, dp(32), 0) }
+                  fl.addView(list); fl.addView(emptyTv, FrameLayout.LayoutParams(MP, WC, Gravity.CENTER))
+                  bar = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL; background = shape(T.sheet, 28, 1, T.line)
+                      setPadding(dp(20), dp(8), dp(10), dp(8)); elevation = dp(8).toFloat(); visibility = View.GONE
+                  }
+                  fl.addView(bar, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply { setMargins(dp(14), 0, dp(14), dp(12)) })
+                  col.addView(fl, lp(MP, 0, 1f))
+
+                  val pl = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(36), dp(36), dp(36), dp(36))
+                      setBackgroundColor(if (T.dark) 0xF2080812.toInt() else 0xF2FFF9F1.toInt()); visibility = View.GONE
+                      isClickable = true
+                  }
+                  pl.addView(ico(R.drawable.ic_folder, T.acc, 56))
+                  pl.addView(tv("Allow access to all files", 26f, h = true).apply { gravity = Gravity.CENTER; setPadding(0, dp(20), 0, dp(10)) })
+                  pl.addView(tv("Needed so Recent and Search can see every file on your phone.", 15f, T.sub).apply { gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(24)) })
+                  pl.addView(pill("Grant access") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+                  })
+                  perm = pl
+                  fr.addView(pl, FrameLayout.LayoutParams(MP, MP))
+                  setContentView(fr)
+                  setTab(0)
+              }
+
+              private fun setTab(i: Int) {
+                  tab = i
+                  for (k in 0..1) {
+                      val t = tabs[k]!!
+                      t.setTextColor(if (k == i) T.onAcc else T.sub)
+                      t.background = if (k == i) shape(T.acc, 18) else null
+                  }
+                  refreshView()
+              }
+
+              private fun empty(t: String?) { emptyTv.text = t; emptyTv.visibility = if (t == null) View.GONE else View.VISIBLE }
+              private fun parentOf(p: String) = p.removePrefix(root.path).substringBeforeLast('/', "").trim('/').ifEmpty { "Internal storage" }
+              private fun rowOf(x: Idx, i: Int): Row {
+                  val p = x.p[i]
+                  return Row(p, p.substring(p.lastIndexOf('/') + 1), x.s[i] < 0, x.s[i], x.t[i], parentOf(p))
+              }
+
+              // ---------- data flow ----------
+              private fun startScan() {
+                  if (scanning) { again = true; return }
+                  scanning = true
+                  if (ix == null) empty("Indexing your files…")
+                  bg.execute {
+                      val r = try { scan(root) { n -> ui.post { if (ix == null) empty("Indexing… $n files") } } } catch (e: Throwable) { null }
+                      ui.post {
+                          scanning = false; scanAt = SystemClock.elapsedRealtime()
+                          if (r != null) ix = r
+                          if (tab == 0 || query.isNotEmpty()) refreshView()
+                          if (again) { again = false; startScan() }
+                      }
+                  }
+              }
+
+              private fun refreshView() {
+                  upB.visibility = if (tab == 1 && query.isEmpty() && cur != root) View.VISIBLE else View.GONE
+                  if (query.isNotEmpty()) runSearch() else if (tab == 0) showRecent() else loadDir()
+              }
+
+              private fun onQuery(s: String) {
+                  query = s.trim()
+                  clearB.visibility = if (s.isEmpty()) View.GONE else View.VISIBLE
+                  refreshView()
+              }
+
+              private fun runSearch() {
+                  val x = ix; val q = query; val v = ++qv
+                  if (x == null) { ad.put(0) { NONE }; empty("Indexing your files…"); subTv.text = "Search"; return }
+                  sx.execute {
+                      val r = findIn(x, q) { v != qv }
+                      if (r != null) ui.post {
+                          if (v == qv) {
+                              ad.put(r.size) { i -> rowOf(x, r[i]) }; list.setSelection(0)
+                              subTv.text = "${r.size} results"
+                              empty(if (r.isEmpty()) "No matches for “$q”" else null)
+                          }
+                      }
+                  }
+              }
+
+              private fun showRecent() {
+                  val x = ix
+                  subTv.text = "Recent"
+                  if (x == null) { ad.put(0) { NONE }; empty("Indexing your files…"); return }
+                  ad.put(x.recent.size) { i -> rowOf(x, x.recent[i]) }
+                  subTv.text = "${x.recent.size} recent files"
+                  empty(if (x.recent.isEmpty()) "No files yet" else null)
+              }
+
+              private fun loadDir() {
+                  val d = cur; val sb = sortBy
+                  subTv.text = "Internal storage" + d.path.removePrefix(root.path)
+                  io.execute {
+                      val cmp = when (sb) {
+                          1 -> compareByDescending<Row> { it.t }
+                          2 -> compareByDescending<Row> { it.size }
+                          else -> compareBy<Row> { it.n.lowercase() }
+                      }
+                      val rows = (d.listFiles() ?: emptyArray())
+                          .map { Row(it.path, it.name, it.isDirectory, it.length(), it.lastModified(), null) }
+                          .sortedWith(compareByDescending<Row> { it.dir }.then(cmp))
+                      ui.post {
+                          if (tab == 1 && query.isEmpty() && cur == d) {
+                              ad.put(rows.size) { i -> rows[i] }
+                              empty(if (rows.isEmpty()) "This folder is empty" else null)
+                          }
+                      }
+                  }
+              }
+
+              private fun up() { if (cur != root) cur.parentFile?.let { cur = it; refreshView(); list.setSelection(0) } }
+              private fun openDir(f: File) { cur = f; if (query.isNotEmpty()) searchEt.setText(""); setTab(1); list.setSelection(0) }
+
+              // ---------- interaction ----------
+              private fun okMime(n: String): Boolean {
+                  if (!pick || mimes.isEmpty()) return true
+                  val m = MimeTypeMap.getSingleton().getMimeTypeFromExtension(n.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+                  return mimes.any { it == "*/*" || it == m || (it.endsWith("/*") && m.startsWith(it.dropLast(1))) }
+              }
+
+              private fun tap(r: Row) {
+                  if (r === NONE) return
+                  if (sel.isNotEmpty() && !(pick && r.dir)) { if (!pick || okMime(r.n)) toggle(r.p); return }
+                  if (r.dir) { openDir(File(r.p)); return }
+                  if (pick) {
+                      if (!okMime(r.n)) return
+                      if (multi) toggle(r.p) else finishPick(listOf(r.p))
+                      return
+                  }
+                  open(File(r.p))
+              }
+
+              private fun hold(r: Row) {
+                  if (r === NONE) return
+                  if (pick) { if (multi && !r.dir && okMime(r.n)) toggle(r.p) } else toggle(r.p)
+              }
+
+              private fun toggle(p: String) { if (!sel.add(p)) sel.remove(p); refreshSel() }
+              private fun refreshSel() { ad.notifyDataSetChanged(); updateBar() }
+
+              private fun uri(p: String) = Uri.Builder().scheme("content").authority("$packageName.share").path(p).build()
+
+              private fun open(f: File) {
+                  try {
+                      val m = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "*/*"
+                      startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri(f.path), m).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                  } catch (e: Exception) { toast("No app can open this file") }
+              }
+
+              private fun finishPick(paths: List<String>) {
+                  val us = paths.map { uri(it) }
+                  val cd = ClipData.newRawUri("files", us[0])
+                  us.drop(1).forEach { cd.addItem(ClipData.Item(it)) }
+                  val r = Intent().setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  r.data = us[0]; r.clipData = cd
+                  setResult(RESULT_OK, r); finish()
+              }
+
+              private fun updateBar() {
+                  bar.removeAllViews()
+                  fun label(t: String) = bar.addView(tv(t, 15f), lp(0, WC, 1f))
+                  if (clip.isNotEmpty()) {
+                      label("${clip.size} to ${if (clipMove) "move" else "copy"}")
+                      bar.addView(ibtn(R.drawable.ic_close, T.txt, false) { clip.clear(); updateBar() })
+                      bar.addView(pill(if (clipMove) "Move here" else "Copy here") { paste() })
+                  } else if (sel.isNotEmpty()) {
+                      label("${sel.size} selected")
+                      if (pick) {
+                          bar.addView(ibtn(R.drawable.ic_close, T.txt, false) { sel.clear(); refreshSel() })
+                          bar.addView(pill("Done") { finishPick(sel.toList()) })
+                      } else {
+                          if (sel.size == 1) bar.addView(ibtn(R.drawable.ic_edit, T.txt, false) { rename() })
+                          bar.addView(ibtn(R.drawable.ic_copy, T.txt, false) { startClip(false) })
+                          bar.addView(ibtn(R.drawable.ic_move, T.txt, false) { startClip(true) })
+                          bar.addView(ibtn(R.drawable.ic_trash, T.txt, false) { confirmDel() })
+                          bar.addView(ibtn(R.drawable.ic_close, T.txt, false) { sel.clear(); refreshSel() })
+                      }
+                  }
+                  bar.visibility = if (bar.childCount > 0) View.VISIBLE else View.GONE
+              }
+
+              private fun startClip(mv: Boolean) {
+                  clip = ArrayList(sel); clipMove = mv; sel.clear()
+                  searchEt.setText(""); setTab(1); updateBar()
+                  toast("Open the destination folder, then tap ${if (mv) "Move" else "Copy"} here")
+              }
+
+              private fun uniq(d: File, n: String): File {
+                  var f = File(d, n); var i = 1
+                  val b = n.substringBeforeLast('.', n)
+                  val e = if (n.contains('.')) "." + n.substringAfterLast('.') else ""
+                  while (f.exists()) { f = File(d, "$b ($i)$e"); i++ }
+                  return f
+              }
+
+              private fun afterOp() { sel.clear(); startScan(); refreshView(); updateBar() }
+
+              private fun paste() {
+                  val items = ArrayList(clip); val mv = clipMove; val dst = cur
+                  clip.clear(); updateBar()
+                  io.execute {
+                      var ok = 0
+                      for (p in items) {
+                          val s = File(p)
+                          if (!s.exists()) continue
+                          if (s.isDirectory && (dst.path == s.path || dst.path.startsWith(s.path + "/"))) continue
+                          if (mv && s.parentFile == dst) continue
+                          val t = uniq(dst, s.name)
+                          try {
+                              if (mv) { if (!s.renameTo(t)) { s.copyRecursively(t); s.deleteRecursively() } } else s.copyRecursively(t)
+                              ok++
+                          } catch (e: Exception) {}
+                      }
+                      ui.post { toast("$ok done"); afterOp() }
+                  }
+              }
+
+              private fun confirmDel() {
+                  val items = sel.toList()
+                  sheet("Delete ${items.size} item${if (items.size > 1) "s" else ""}?", listOf(
+                      a(R.drawable.ic_trash, "Delete permanently", {
+                          sel.clear(); updateBar()
+                          io.execute { items.forEach { File(it).deleteRecursively() }; ui.post { afterOp() } }
+                      }),
+                      a(R.drawable.ic_close, "Cancel", {})
+                  ), note = "This can’t be undone.")
+              }
+
+              private fun rename() {
+                  val f = File(sel.first())
+                  askText("Rename", f.name) { n ->
+                      io.execute { f.renameTo(File(f.parentFile, n)); ui.post { afterOp() } }
+                  }
+              }
+
+              private fun showMenu() {
+                  val items = mutableListOf<Triple<Int, String, () -> Unit>>()
+                  items.add(a(R.drawable.ic_plus, "New folder", {
+                      askText("New folder", "") { n -> io.execute { File(cur, n).mkdirs(); ui.post { afterOp(); setTab(1) } } }
+                  }))
+                  items.add(a(R.drawable.ic_sort, "Sort folders", {
+                      sheet("Sort by", listOf(
+                          a(R.drawable.ic_sort, "Name", { sortBy = 0; refreshView() }),
+                          a(R.drawable.ic_sort, "Newest first", { sortBy = 1; refreshView() }),
+                          a(R.drawable.ic_sort, "Biggest first", { sortBy = 2; refreshView() })))
+                  }))
+                  items.add(a(R.drawable.ic_search, "Re-index files", { startScan(); toast("Re-indexing…") }))
+                  items.add(a(R.drawable.ic_tile, "Add to Quick Settings", {
+                      try {
+                          getSystemService(StatusBarManager::class.java).requestAddTileService(
+                              ComponentName(this, FmTile::class.java), "Files",
+                              Icon.createWithResource(this, R.drawable.ic_folder), mainExecutor) { }
+                      } catch (e: Exception) { toast("Edit your Quick Settings and drag ‘Files’ in") }
+                  }))
+                  items.add(a(R.drawable.ic_pin, "Always use for file pickers", {
+                      sheet("Make Files your picker", listOf(
+                          a(R.drawable.ic_info, "Open default app settings", {
+                              try { startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) } catch (e: Exception) {}
+                          })),
+                          note = "When any app asks for a file, choose Files in the system chooser and tap “Always”. " +
+                              "Android remembers it per request type, so do it once for each kind of picker you want.")
+                  }))
+                  sheet(if (pick) "Options" else "Files", items)
+              }
+
+              // ---------- list ----------
+              inner class Ad : BaseAdapter() {
+                  var n = 0
+                  var g: (Int) -> Row = { NONE }
+                  fun put(c: Int, f: (Int) -> Row) { n = c; g = f; notifyDataSetChanged() }
+                  override fun getCount() = n
+                  override fun getItem(i: Int): Any = i
+                  override fun getItemId(i: Int) = i.toLong()
+                  override fun getView(i: Int, cv: View?, p: ViewGroup?): View {
+                      val h = (cv?.tag as? H) ?: H()
+                      h.bind(g(i))
+                      return h.v
+                  }
+              }
+
+              inner class H {
+                  val tile = FrameLayout(this@Main)
+                  val icon = ico(R.drawable.ic_file)
+                  val nm = tv("", 16f)
+                  val sb = tv("", 12f, T.sub)
+                  val ck = FrameLayout(this@Main)
+                  val ckI = ico(R.drawable.ic_check, T.onAcc, 16)
+                  val card = LinearLayout(this@Main)
+                  val v = FrameLayout(this@Main)
+
+                  init {
+                      tile.addView(icon.apply { layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER) })
+                      card.gravity = Gravity.CENTER_VERTICAL
+                      card.setPadding(dp(12), dp(10), dp(14), dp(10))
+                      card.addView(tile, lp(dp(44), dp(44)).apply { rightMargin = dp(12) })
+                      val c = LinearLayout(this@Main).apply { orientation = LinearLayout.VERTICAL }
+                      nm.maxLines = 2
+                      nm.ellipsize = TextUtils.TruncateAt.MIDDLE
+                      // long names shrink until the whole name is visible
+                      nm.setAutoSizeTextTypeUniformWithConfiguration(8, 17, 1, TypedValue.COMPLEX_UNIT_SP)
+                      sb.isSingleLine = true; sb.ellipsize = TextUtils.TruncateAt.END; sb.setPadding(0, dp(3), 0, 0)
+                      c.addView(nm); c.addView(sb)
+                      card.addView(c, lp(0, WC, 1f))
+                      ck.addView(ckI.apply { layoutParams = FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER) })
+                      card.addView(ck, lp(dp(26), dp(26)).apply { leftMargin = dp(10) })
+                      v.setPadding(dp(12), dp(3), dp(12), dp(3))
+                      v.addView(card)
+                      v.tag = this
+                  }
+
+                  fun bind(r: Row) {
+                      val ct = if (r.dir) -1 else cat(r.n)
+                      val col = if (r.dir) 0xFFFFB547.toInt() else CCOL[ct]
+                      icon.setImageResource(if (r.dir) R.drawable.ic_folder else CICON[ct])
+                      icon.setColorFilter(col)
+                      tile.background = shape((0x33 shl 24) or (col and 0xFFFFFF), 14)
+                      nm.setTextColor(T.txt)
+                      nm.text = r.n
+                      sb.text = (if (r.dir) "Folder" else Formatter.formatShortFileSize(this@Main, r.size)) +
+                          " · " + df.format(Date(r.t)) + (if (r.sub != null) " · " + r.sub else "")
+                      val on = sel.contains(r.p)
+                      card.background = if (on) shape((0x40 shl 24) or (T.acc and 0xFFFFFF), 20, 2, T.acc) else shape(T.card, 20)
+                      ck.visibility = if (sel.isNotEmpty() || (pick && multi && !r.dir)) View.VISIBLE else View.GONE
+                      ck.background = if (on) shape(T.acc, 13) else shape(0, 13, 2, T.sub)
+                      ckI.visibility = if (on) View.VISIBLE else View.INVISIBLE
+                      v.alpha = if (pick && !r.dir && !okMime(r.n)) 0.35f else 1f
+                  }
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Files-APK
+          path: app/build/outputs/apk/release/*.apk
