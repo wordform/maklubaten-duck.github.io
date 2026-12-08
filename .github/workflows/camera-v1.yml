@@ -1,0 +1,404 @@
+# Reel Cam v1.1 - records screen and camera as SEPARATE files at the same time. No merging.
+# USE: put at .github/workflows/build-reel-cam.yml in your GitHub repo > Actions > "Build Reel Cam" > Run workflow
+#      > download artifact "ReelCam-apk" > install app-debug.apk. (Each CI build has a new debug key, so uninstall the old build first.)
+name: Build Reel Cam
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build-reel-cam.yml']
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+
+      - name: Generate Android project
+        run: |
+          mkdir -p app/src/main/java/lab/a100c/cameralab
+          printf 'org.gradle.jvmargs=-Xmx2g\n' > gradle.properties
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ReelCam"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "lab.a100c.cameralab"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "lab.a100c.reelcam"
+                  minSdk = 30
+                  targetSdk = 34
+                  versionCode = 3
+                  versionName = "2.1"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <application android:label="Reel Cam" android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+                  <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".RecordService" android:exported="false"
+                      android:foregroundServiceType="mediaProjection|camera|microphone" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/lab/a100c/cameralab/MainActivity.kt <<'EOF'
+          package lab.a100c.cameralab
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.projection.MediaProjectionManager
+          import android.os.Bundle
+          import android.os.Environment
+          import android.widget.*
+          import java.io.File
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var swScreen: Switch
+              private lateinit var swMic: Switch
+              private lateinit var swLock: Switch
+              private lateinit var rgCam: RadioGroup
+              private lateinit var rgRes: RadioGroup
+              private lateinit var rgBit: RadioGroup
+              private lateinit var rgHz: RadioGroup
+
+              private fun RadioGroup.idx() = checkedRadioButtonId - 1
+
+              private fun choice(p: LinearLayout, title: String, opts: List<String>, def: Int): RadioGroup {
+                  p.addView(TextView(this).apply { text = title; setPadding(0, 16, 0, 2) })
+                  val g = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+                  opts.forEachIndexed { i, s -> g.addView(RadioButton(this).apply { id = i + 1; text = s }) }
+                  g.check(def + 1)
+                  p.addView(g)
+                  return g
+              }
+
+              private fun sw(p: LinearLayout, t: String, on: Boolean) = Switch(this).apply { text = t; isChecked = on }.also { p.addView(it) }
+              private fun btn(p: LinearLayout, t: String, f: () -> Unit) = p.addView(Button(this).apply { text = t; setOnClickListener { f() } })
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(28, 20, 28, 20) }
+                  rgCam = choice(col, "Camera", listOf("Front (face)", "Rear (point at screen)"), 0)
+                  swScreen = sw(col, "Record this phone's screen", true)
+                  swMic = sw(col, "Record microphone", true)
+                  swLock = sw(col, "Lock exposure + white balance (steady look)", true)
+                  rgRes = choice(col, "Camera resolution (30 fps)", listOf("720p", "1080p"), 0)
+                  rgBit = choice(col, "Camera bitrate", listOf("4 Mbps", "8 Mbps", "12 Mbps"), 1)
+                  rgHz = choice(col, "Flicker fix (anti-banding)", listOf("Auto", "50 Hz", "60 Hz"), 0)
+                  btn(col, "● START RECORDING") { start() }
+                  btn(col, "■ STOP") {
+                      startService(Intent(this, RecordService::class.java).setAction("STOP"))
+                  }
+                  status = TextView(this).apply { textSize = 12f; setTextIsSelectable(true); setPadding(0, 12, 0, 0) }
+                  col.addView(status)
+                  setContentView(ScrollView(this).apply { addView(col) })
+                  requestPermissions(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
+                  RecordService.onLog = { s -> runOnUiThread { log(s) } }
+                  log("Tap START. The app goes to the background; stop from the notification or here.")
+              }
+
+              private fun log(s: String) { status.append(s + "\n") }
+
+              private fun start() {
+                  if (RecordService.running) { log("Already recording."); return }
+                  val need = mutableListOf<String>()
+                  if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) need += Manifest.permission.CAMERA
+                  if (swMic.isChecked && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) need += Manifest.permission.RECORD_AUDIO
+                  if (need.isNotEmpty()) { requestPermissions(need.toTypedArray(), 1); log("Allow permissions, then tap START again."); return }
+                  if (swScreen.isChecked) {
+                      startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 42)
+                  } else launch(0, null)
+              }
+
+              private fun launch(code: Int, data: Intent?) {
+                  val i = Intent(this, RecordService::class.java)
+                      .putExtra("mic", swMic.isChecked).putExtra("lock", swLock.isChecked)
+                      .putExtra("facing", rgCam.idx()).putExtra("res", rgRes.idx())
+                      .putExtra("mbps", intArrayOf(4, 8, 12)[rgBit.idx()]).putExtra("ab", intArrayOf(3, 1, 2)[rgHz.idx()])
+                  if (data != null) i.putExtra("code", code).putExtra("data", data)
+                  startForegroundService(i)
+                  moveTaskToBack(true)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(req, res, data)
+                  if (req != 42) return
+                  if (res == RESULT_OK && data != null) launch(res, data) else log("Screen capture permission denied.")
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/lab/a100c/cameralab/RecordService.kt <<'EOF'
+          package lab.a100c.cameralab
+
+          import android.app.*
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.drawable.Icon
+          import android.hardware.camera2.*
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.MediaMetadataRetriever
+          import android.media.MediaRecorder
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.provider.MediaStore
+          import android.util.Range
+          import android.util.Size
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          fun saveToGallery(ctx: Context, f: File, name: String): String = try {
+              val v = ContentValues().apply {
+                  put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                  put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                  put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/ReelCam")
+              }
+              val uri = ctx.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v)!!
+              ctx.contentResolver.openOutputStream(uri)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
+              "Saved to Gallery > Movies/ReelCam: $name"
+          } catch (e: Throwable) { "Gallery save failed ($name): $e" }
+
+          class RecordService : Service() {
+              companion object {
+                  var onLog: ((String) -> Unit)? = null
+                  @Volatile var running = false
+              }
+
+              private val ui = Handler(Looper.getMainLooper())
+              private lateinit var ht: HandlerThread
+              private lateinit var h: Handler
+              private var mp: MediaProjection? = null
+              private var vd: VirtualDisplay? = null
+              private var screenRec: MediaRecorder? = null
+              private var camRec: MediaRecorder? = null
+              private var cam: CameraDevice? = null
+              private var sess: CameraCaptureSession? = null
+              private var screenFile: File? = null
+              private var camFile: File? = null
+              private var offset = 0L
+              private var done = false
+
+              override fun onBind(i: Intent?): IBinder? = null
+              private fun log(s: String) { ui.post { onLog?.invoke(s) } }
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  if (i?.action == "STOP") { if (::h.isInitialized) h.post { wrapUp() }; return START_NOT_STICKY }
+                  if (running || i == null) return START_NOT_STICKY
+                  running = true
+                  val screen = i.hasExtra("data")
+                  val mic = i.getBooleanExtra("mic", true)
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("rec", "Reel Cam", NotificationManager.IMPORTANCE_LOW))
+                  val stop = PendingIntent.getService(this, 0, Intent(this, RecordService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
+                  val n = Notification.Builder(this, "rec").setContentTitle("Reel Cam recording")
+                      .setContentText("Tap Stop when finished")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Stop", stop).build())
+                      .build()
+                  var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                  if (screen) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                  if (mic) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                  startForeground(1, n, type)
+                  ht = HandlerThread("rec").also { it.start() }
+                  h = Handler(ht.looper)
+                  h.post { begin(i, screen, mic) }
+                  return START_NOT_STICKY
+              }
+
+              private fun begin(i: Intent, screen: Boolean, mic: Boolean) {
+                  val facing = if (i.getIntExtra("facing", 0) == 1) CameraCharacteristics.LENS_FACING_BACK else CameraCharacteristics.LENS_FACING_FRONT
+                  val res = i.getIntExtra("res", 0)
+                  val mbps = i.getIntExtra("mbps", 8)
+                  val ab = i.getIntExtra("ab", 3)
+                  val lock = i.getBooleanExtra("lock", true)
+                  val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                  val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES)!!
+                  camFile = File(dir, (if (facing == CameraCharacteristics.LENS_FACING_BACK) "rear_" else "face_") + stamp + ".mp4")
+                  try {
+                      if (screen) {
+                          screenFile = File(dir, "screen_$stamp.mp4")
+                          val dm = resources.displayMetrics
+                          val m = getSystemService(MediaProjectionManager::class.java)
+                              .getMediaProjection(i.getIntExtra("code", 0), @Suppress("DEPRECATION") i.getParcelableExtra<Intent>("data")!!)
+                          mp = m
+                          m.registerCallback(object : MediaProjection.Callback() {
+                              override fun onStop() { log("Screen capture ended."); wrapUp() }
+                          }, h)
+                          val w = (minOf(dm.widthPixels, 720) / 2) * 2
+                          val hh = ((dm.heightPixels * w.toFloat() / dm.widthPixels).toInt() / 2) * 2
+                          val r = MediaRecorder()
+                          screenRec = r
+                          r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                          r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                          r.setOutputFile(screenFile!!.path)
+                          r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                          r.setVideoSize(w, hh)
+                          r.setVideoFrameRate(30)
+                          r.setVideoEncodingBitRate(4_000_000)
+                          r.prepare()
+                          vd = m.createVirtualDisplay("scr", w, hh, dm.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, h)
+                      }
+                      val cm = getSystemService(CameraManager::class.java)
+                      val id = cm.cameraIdList.first { cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == facing }
+                      val c = cm.getCameraCharacteristics(id)
+                      val want = if (res == 1) Size(1920, 1080) else Size(1280, 720)
+                      val sizes = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputSizes(MediaRecorder::class.java)
+                      val size = sizes.firstOrNull { it.width == want.width && it.height == want.height }
+                          ?: sizes.filter { it.width <= want.width }.maxByOrNull { it.width * it.height }!!
+                      val useMic = mic && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                      val r = MediaRecorder()
+                      camRec = r
+                      if (useMic) r.setAudioSource(MediaRecorder.AudioSource.MIC)
+                      r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                      r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                      r.setOutputFile(camFile!!.path)
+                      r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                      if (useMic) { r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC); r.setAudioEncodingBitRate(128_000); r.setAudioSamplingRate(44100) }
+                      r.setVideoSize(size.width, size.height)
+                      r.setVideoFrameRate(30)
+                      r.setVideoEncodingBitRate(mbps * 1_000_000)
+                      r.setOrientationHint(c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270)
+                      r.prepare()
+                      val fps = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)!!
+                      val range: Range<Int> = fps.firstOrNull { it.lower == 30 && it.upper == 30 } ?: fps.maxByOrNull { it.upper * 100 + it.lower }!!
+                      val abOk = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)?.contains(ab) == true
+                      val cvOk = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO) == true
+                      log("Camera ${size.width}x${size.height} fps=$range mic=$useMic antibanding=${if (abOk) ab else "n/a"} lock=$lock")
+                      cm.openCamera(id, object : CameraDevice.StateCallback() {
+                          override fun onOpened(d: CameraDevice) {
+                              cam = d
+                              try {
+                                  val surf = r.surface
+                                  fun req(lockNow: Boolean): CaptureRequest {
+                                      val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                                      b.addTarget(surf)
+                                      b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+                                      if (abOk) b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, ab)
+                                      if (cvOk) b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                                      if (lockNow) { b.set(CaptureRequest.CONTROL_AE_LOCK, true); b.set(CaptureRequest.CONTROL_AWB_LOCK, true) }
+                                      return b.build()
+                                  }
+                                  @Suppress("DEPRECATION")
+                                  d.createCaptureSession(listOf(surf), object : CameraCaptureSession.StateCallback() {
+                                      override fun onConfigured(s: CameraCaptureSession) {
+                                          sess = s
+                                          try {
+                                              s.setRepeatingRequest(req(false), null, h)
+                                              h.postDelayed({
+                                                  try {
+                                                      if (lock) s.setRepeatingRequest(req(true), null, h)
+                                                      screenRec?.start()
+                                                      val ts = SystemClock.elapsedRealtime()
+                                                      r.start()
+                                                      offset = SystemClock.elapsedRealtime() - ts
+                                                      if (screenRec == null) offset = 0
+                                                      log("RECORDING... (sync offset ${offset} ms). Use the notification Stop button.")
+                                                  } catch (e: Throwable) { log("FAIL start: $e"); wrapUp() }
+                                              }, if (lock) 1500L else 300L)
+                                          } catch (e: Throwable) { log("FAIL camera request: $e"); wrapUp() }
+                                      }
+                                      override fun onConfigureFailed(s: CameraCaptureSession) { log("FAIL camera session"); wrapUp() }
+                                  }, h)
+                              } catch (e: Throwable) { log("FAIL session: $e"); wrapUp() }
+                          }
+                          override fun onDisconnected(d: CameraDevice) { log("Camera disconnected"); wrapUp() }
+                          override fun onError(d: CameraDevice, e: Int) { log("FAIL camera error $e"); wrapUp() }
+                      }, h)
+                  } catch (e: Throwable) { log("FAIL setup: $e"); wrapUp() }
+              }
+
+              private fun info(f: File?): String = try {
+                  val r = MediaMetadataRetriever()
+                  r.setDataSource(f!!.path)
+                  val d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                  val n = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
+                  r.release()
+                  val fps = if (d != null && n != null && d.toLong() > 0) " ~" + (n.toLong() * 1000 / d.toLong()) + " fps" else ""
+                  "${f.length() / 1024} KB, ${d} ms, ${n} frames$fps"
+              } catch (e: Throwable) { "unreadable" }
+
+              private fun wrapUp() {
+                  if (done) return
+                  done = true
+                  fun s(name: String, f: () -> Unit) { try { f() } catch (e: Throwable) { log("stop $name: ${e.javaClass.simpleName}") } }
+                  s("cam recorder") { camRec?.stop() }
+                  s("session") { sess?.close() }
+                  s("camera") { cam?.close() }
+                  s("cam release") { camRec?.release() }
+                  s("screen recorder") { screenRec?.stop() }
+                  s("display") { vd?.release() }
+                  s("screen release") { screenRec?.release() }
+                  s("projection") { mp?.stop() }
+                  for (f in listOfNotNull(screenFile, camFile)) {
+                      if (f.exists() && f.length() > 0) {
+                          log("${f.name}: ${info(f)}")
+                          log(saveToGallery(this, f, f.name))
+                      } else log("${f.name}: no data recorded")
+                  }
+                  if (screenFile != null) log("Face clip started $offset ms after the screen clip (trim this when editing).")
+                  log("DONE. Separate files, same timestamp, are in Gallery > Movies/ReelCam.")
+                  running = false
+                  ui.post { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+                  ht.quitSafely()
+              }
+          }
+          EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReelCam-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
