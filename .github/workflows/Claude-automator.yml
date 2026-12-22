@@ -2,14 +2,19 @@ name: Build Claude Automator APK
 
 # Run from "Actions" -> "Build Claude Automator APK" -> "Run workflow".
 # Standalone Claude account automator targeting com.anthropic.claude directly:
-#   1. DuckDuckGo (@duck.com) address generation
-#   2. Enter email in com.anthropic.claude
-#   3. Gmail magic-link copy
-#   4. Built-in Incognito WebView magic-link open -> extract 6-digit OTP
-#   5. Paste OTP in com.anthropic.claude
-#   6. Complete 4 onboarding screens (Agreement, Name, Improve AI, Stay on Free)
-#   7. Save created email in the app, open drawer -> profile/settings -> Sign out
-#      (ticks "Remove from this device" and confirms Sign out)
+#   Sign up mode:
+#     1. DuckDuckGo (@duck.com) address generation
+#     2. Enter email in com.anthropic.claude
+#     3. Gmail magic-link copy
+#     4. Built-in Incognito WebView magic-link open -> extract 6-digit OTP
+#     5. Paste OTP in com.anthropic.claude
+#     6. Complete 4 onboarding screens (Agreement, Name, Improve AI, Stay on Free)
+#     7. Save created email in the app, open drawer -> profile/settings -> Sign out
+#        (ticks "Remove from this device" and confirms Sign out)
+#   Sign in mode:
+#     1. Add/save emails to list, select any saved email (or enter a new one)
+#     2. Enter selected email in com.anthropic.claude
+#     3. Gmail magic-link copy -> WebView OTP -> paste OTP -> done (stays signed in)
 on:
   workflow_dispatch:
 
@@ -89,8 +94,8 @@ jobs:
                   applicationId = "com.personal.claudeautomator"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 3
+                  versionName = "1.2"
               }
 
               signingConfigs {
@@ -460,6 +465,17 @@ jobs:
                       .apply()
               }
 
+              fun loadSignInEmail(ctx: Context): String {
+                  return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .getString("signin_email", "") ?: ""
+              }
+
+              fun saveSignInEmail(ctx: Context, email: String) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putString("signin_email", email)
+                      .apply()
+              }
+
               fun savePackages(ctx: Context, claude: String, duck: String, gmail: String) {
                   ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                       .putString("claude_pkg", claude)
@@ -501,11 +517,32 @@ jobs:
               }
 
               fun addSavedEmail(ctx: Context, email: String) {
+                  val clean = email.trim()
+                  if (clean.isEmpty() || !clean.contains("@")) return
                   val current = _savedEmails.value.ifEmpty { loadSavedEmails(ctx) }
-                  if (current.any { it.email.equals(email, ignoreCase = true) }) return
-                  val updated = listOf(SavedEmail(email, System.currentTimeMillis())) + current
+                  if (current.any { it.email.equals(clean, ignoreCase = true) }) return
+                  val updated = listOf(SavedEmail(clean, System.currentTimeMillis())) + current
                   persistEmails(ctx, updated)
-                  log("Saved email: $email")
+                  log("Saved email: $clean")
+              }
+
+              fun addSavedEmailsBulk(ctx: Context, rawText: String): Int {
+                  val tokens = rawText.split(Regex("""[\s,;]+"""))
+                      .map { it.trim() }
+                      .filter { it.contains("@") && it.contains(".") }
+                  var added = 0
+                  var current = _savedEmails.value.ifEmpty { loadSavedEmails(ctx) }
+                  for (em in tokens) {
+                      if (current.none { it.email.equals(em, ignoreCase = true) }) {
+                          current = listOf(SavedEmail(em, System.currentTimeMillis())) + current
+                          added++
+                      }
+                  }
+                  if (added > 0) {
+                      persistEmails(ctx, current)
+                      log("Added $added email(s) to saved list")
+                  }
+                  return added
               }
 
               fun removeSavedEmail(ctx: Context, email: String) {
@@ -668,27 +705,31 @@ jobs:
                   overlayStatusText?.text = msg
               }
 
-              fun startAutomation(config: AutomationConfig) {
+              fun startAutomation(config: AutomationConfig, signInEmail: String? = null) {
                   if (job?.isActive == true) return
                   AutomatorState.saveConfig(this, config)
+                  val targetSignIn = signInEmail?.trim()?.takeIf { it.isNotEmpty() }
+                  if (targetSignIn != null) {
+                      AutomatorState.saveSignInEmail(this, targetSignIn)
+                  }
                   AutomatorState.setRunning(true)
                   setOverlayText("Starting...", true)
 
                   job = scope.launch {
                       try {
-                          for (i in 1..config.accountCount) {
+                          if (targetSignIn != null) {
                               var tryNo = 0
                               while (true) {
                                   tryNo++
                                   try {
-                                      runSingleAccount(i, config.accountCount, config)
+                                      runSignIn(targetSignIn, config)
                                       break
                                   } catch (ce: CancellationException) {
                                       throw ce
                                   } catch (e: Throwable) {
-                                      AutomatorState.log("Run $i/${config.accountCount} failed (try $tryNo): ${e.message ?: e::class.java.simpleName}")
-                                      if (tryNo >= 3) throw e
-                                      setStatus("Run $i: retrying")
+                                      AutomatorState.log("Sign in failed (try $tryNo): ${e.message ?: e::class.java.simpleName}")
+                                      if (tryNo >= 2) throw e
+                                      setStatus("Sign in: retrying")
                                       try {
                                           recoverCleanState(config)
                                       } catch (ce2: CancellationException) {
@@ -698,14 +739,61 @@ jobs:
                                       }
                                   }
                               }
-                              delay(1500)
+                          } else {
+                              for (i in 1..config.accountCount) {
+                                  var tryNo = 0
+                                  while (true) {
+                                      tryNo++
+                                      try {
+                                          runSingleAccount(i, config.accountCount, config)
+                                          break
+                                      } catch (ce: CancellationException) {
+                                          throw ce
+                                      } catch (e: Throwable) {
+                                          AutomatorState.log("Run $i/${config.accountCount} failed (try $tryNo): ${e.message ?: e::class.java.simpleName}")
+                                          if (tryNo >= 3) throw e
+                                          setStatus("Run $i: retrying")
+                                          try {
+                                              recoverCleanState(config)
+                                          } catch (ce2: CancellationException) {
+                                              throw ce2
+                                          } catch (e2: Throwable) {
+                                              AutomatorState.log("Recovery error: ${e2.message}")
+                                          }
+                                      }
+                                  }
+                                  delay(1500)
+                              }
+                              setStatus("All ${config.accountCount} account(s) finished!")
+                              launchApp(packageName)
                           }
-                          setStatus("All ${config.accountCount} account(s) finished!")
-                          launchApp(packageName)
                       } catch (_: CancellationException) {
                           AutomatorState.updateStatus("Automation stopped")
                       } catch (e: Throwable) {
                           AutomatorState.updateStatus("Error: ${e.message ?: e::class.java.simpleName}")
+                      } finally {
+                          AutomatorState.setRunning(false)
+                          setOverlayText("Done", false)
+                      }
+                  }
+              }
+
+              fun startSignOutOnly(config: AutomationConfig) {
+                  if (job?.isActive == true) return
+                  AutomatorState.saveConfig(this, config)
+                  AutomatorState.setRunning(true)
+                  setOverlayText("Signing out...", true)
+
+                  job = scope.launch {
+                      try {
+                          setStatus("Signing out of Claude...")
+                          stepClaudeSignOut(config.claudePackage)
+                          setStatus("Signed out of Claude!")
+                          launchApp(packageName)
+                      } catch (_: CancellationException) {
+                          AutomatorState.updateStatus("Automation stopped")
+                      } catch (e: Throwable) {
+                          AutomatorState.updateStatus("Sign out error: ${e.message ?: e::class.java.simpleName}")
                       } finally {
                           AutomatorState.setRunning(false)
                           setOverlayText("Done", false)
@@ -761,12 +849,36 @@ jobs:
                   stepClaudeEnterOtp(cfg.claudePackage, otpCode)
 
                   setStatus("$tag Claude: onboarding")
-                  stepClaudeOnboarding(name)
+                  stepClaudeOnboarding(cfg.claudePackage, name)
 
                   setStatus("$tag Saving email & signing out")
                   stepSaveAndSignOut(cfg.claudePackage, email)
 
                   setStatus("$tag Completed $email")
+              }
+
+              private suspend fun runSignIn(email: String, cfg: AutomationConfig) {
+                  val tag = "[Sign in]"
+
+                  setStatus("$tag Claude: enter email")
+                  stepClaudeEnterEmail(cfg.claudePackage, email)
+
+                  setStatus("$tag Gmail: copy magic link")
+                  stepGmailCopyMagicLink(cfg.gmailPackage, email)
+
+                  setStatus("$tag WebView: get OTP")
+                  val otpCode = stepWebViewIncognitoGetOtp()
+
+                  setStatus("$tag Claude: paste OTP")
+                  stepClaudeEnterOtp(cfg.claudePackage, otpCode)
+
+                  setStatus("$tag Waiting for Claude home...")
+                  val deadline = System.currentTimeMillis() + 30_000
+                  while (System.currentTimeMillis() < deadline) {
+                      if (isClaudeHomeVisible()) break
+                      delay(500)
+                  }
+                  setStatus("Signed in as $email")
               }
 
               // ------------------------------------------------------------------
@@ -1085,15 +1197,35 @@ jobs:
                       )
               } != null
 
-              private fun isClaudeHomeVisible(): Boolean = findBestNode { n ->
-                  n.isVisibleToUser && (
-                      nodeTextMatchesContains(n, "How can I help") ||
-                          nodeTextMatchesContains(n, "Let’s noodle") ||
-                          nodeTextMatchesContains(n, "Let's noodle") ||
-                          nodeTextMatchesContains(n, "Message Claude") ||
-                          nodeTextMatchesExact(n, "New chat")
-                      )
-              } != null
+              private fun isClaudeHomeVisible(): Boolean {
+                  val textMatch = findBestNode { n ->
+                      n.isVisibleToUser && (
+                          nodeTextMatchesContains(n, "How can I help") ||
+                              nodeTextMatchesContains(n, "Let’s noodle") ||
+                              nodeTextMatchesContains(n, "Let's noodle") ||
+                              nodeTextMatchesContains(n, "Message Claude") ||
+                              nodeTextMatchesContains(n, "Chat with Claude") ||
+                              nodeTextMatchesContains(n, "Ask Claude") ||
+                              nodeTextMatchesExact(n, "New chat")
+                          )
+                  } != null
+                  if (textMatch) return true
+
+                  // Fallback: on New chat homepage, neither login/OTP/onboarding is showing,
+                  // and both the bottom chat input and top-left hamburger button are present.
+                  if (isClaudeLoginScreen() || isClaudeOtpScreen() ||
+                      isPage1Terms() || isPage2Name() || isPage3ImproveAi() || isPage4ChoosePlan()
+                  ) {
+                      return false
+                  }
+                  val (_, sh) = screenSize()
+                  val hasBottomInput = allNodes().any { n ->
+                      val r = boundsOf(n)
+                      n.isVisibleToUser && r.top > sh * 0.45f &&
+                          (n.isEditable || (n.className?.toString()?.contains("EditText", ignoreCase = true) == true))
+                  }
+                  return hasBottomInput && findHamburgerButton() != null
+              }
 
               private suspend fun stepClaudeEnterEmail(claudePkg: String, email: String) {
                   launchApp(claudePkg)
@@ -1364,7 +1496,8 @@ jobs:
                   }
 
                   val (w, h) = screenSize()
-                  val firstWord = duckEmail.substringBefore("-")
+                  val localPart = duckEmail.substringBefore("@")
+                  val firstWord = if (localPart.contains("-")) localPart.substringBefore("-") else localPart
 
                   var attempt = 0
                   while (true) {
@@ -1390,7 +1523,8 @@ jobs:
                           continue
                       }
 
-                      if (isTextVisibleOnScreen(firstWord)) {
+                      val matchesGmailToMe = duckEmail.endsWith("@gmail.com", ignoreCase = true) && isTextVisibleOnScreen("to me")
+                      if (isTextVisibleOnScreen(firstWord) || matchesGmailToMe) {
                           AutomatorState.log("Opened email addressed to $duckEmail")
                           break
                       }
@@ -1559,7 +1693,7 @@ jobs:
                       "Let's create your account", "Let’s create your account",
                       "I agree to Anthropic", "What's your name", "What’s your name",
                       "Help improve our AI models", "Choose a plan", "Stay on Free",
-                      "How can I help", "New chat"
+                      "How can I help", "New chat", "Message Claude", "Let's noodle", "Let’s noodle"
                   )
                   return phrases.any { p ->
                       findBestNode { n -> n.isVisibleToUser && nodeTextMatchesContains(n, p) } != null
@@ -1637,7 +1771,7 @@ jobs:
                           }
                       }
 
-                      // Wait to see if Claude transitions to "Signing in..." -> onboarding
+                      // Wait to see if Claude transitions to onboarding OR straight to home (Sign in)
                       val progressed = waitForBestNode(10_000) { n ->
                           n.isVisibleToUser && (
                               nodeTextMatchesContains(n, "Let's create your account") ||
@@ -1646,11 +1780,16 @@ jobs:
                                   nodeTextMatchesContains(n, "What's your name") ||
                                   nodeTextMatchesContains(n, "What’s your name") ||
                                   nodeTextMatchesContains(n, "Help improve our AI models") ||
-                                  nodeTextMatchesContains(n, "Choose a plan")
+                                  nodeTextMatchesContains(n, "Choose a plan") ||
+                                  nodeTextMatchesContains(n, "How can I help") ||
+                                  nodeTextMatchesContains(n, "Message Claude") ||
+                                  nodeTextMatchesContains(n, "Let's noodle") ||
+                                  nodeTextMatchesContains(n, "Let’s noodle") ||
+                                  nodeTextMatchesExact(n, "New chat")
                               )
                       }
                       if (progressed != null || isOnboardingOrHomeVisible()) {
-                          AutomatorState.log("OTP accepted -> onboarding started")
+                          AutomatorState.log("OTP accepted")
                           return
                       }
                       AutomatorState.log("OTP screen still visible after attempt $attempt; retrying...")
@@ -1694,25 +1833,51 @@ jobs:
                       )
               } != null
 
-              private suspend fun stepClaudeOnboarding(profileName: String) {
+              private suspend fun stepClaudeOnboarding(claudePkg: String, profileName: String) {
                   val deadline = System.currentTimeMillis() + 180_000
                   var nameEntered = false
                   var homeStableSince = 0L
 
                   while (System.currentTimeMillis() < deadline) {
+                      if (currentPkg() != claudePkg) {
+                          AutomatorState.log("Left Claude during onboarding (now ${currentPkg()}); pressing Back")
+                          performGlobalAction(GLOBAL_ACTION_BACK)
+                          delay(900)
+                          if (currentPkg() != claudePkg) {
+                              launchApp(claudePkg)
+                              delay(1200)
+                          }
+                          continue
+                      }
+
+                      // Dismiss optional system/permission/welcome popups after Stay on Free
+                      val dismissPopup = findBestNode { n ->
+                          n.isVisibleToUser && (
+                              nodeTextMatchesExact(n, "Not now") ||
+                                  nodeTextMatchesExact(n, "Maybe later") ||
+                                  nodeTextMatchesExact(n, "Don't allow") ||
+                                  nodeTextMatchesExact(n, "Don’t allow")
+                              )
+                      }
+                      if (dismissPopup != null && !isPage1Terms() && !isPage2Name() && !isPage3ImproveAi() && !isPage4ChoosePlan()) {
+                          AutomatorState.log("Dismissing popup: ${combinedNodeText(dismissPopup)}")
+                          clickOrTapNode(dismissPopup)
+                          delay(900)
+                          continue
+                      }
+
                       when {
                           isPage1Terms() -> {
                               homeStableSince = 0L
                               AutomatorState.log("Onboarding Page 1: Let's create your account")
                               val (sw, sh) = screenSize()
-                              if (ensureTermsChecked(sw, sh)) {
+                              if (ensureTermsChecked(sw, sh, claudePkg)) {
                                   delay(500)
                                   val cont = findExactContinueButton()
                                   if (cont != null && cont.isEnabled) {
                                       clickOrTapNode(cont)
                                       delay(1500)
                                   } else {
-                                      // Even if isEnabled isn't reported, tap Continue if checkbox is ticked
                                       cont?.let {
                                           clickOrTapNode(it)
                                           delay(1500)
@@ -1791,50 +1956,119 @@ jobs:
                   throw IllegalStateException("Onboarding did not finish within 3 minutes")
               }
 
-              private fun findFirstTermsCheckbox(screenH: Int): AccessibilityNodeInfo? {
+              private fun findFirstTermsCheckbox(screenW: Int, screenH: Int): AccessibilityNodeInfo? {
                   val anchorBtn = findExactContinueButton()
                   val btnTop = anchorBtn?.let { boundsOf(it).top } ?: screenH
                   val promoTop = findBestNode { n ->
                       n.isVisibleToUser && nodeTextMatchesContains(n, "Subscribe to occasional")
                   }?.let { boundsOf(it).top }
                   val limit = promoTop ?: btnTop
+                  // ONLY return an actual narrow checkbox node; never return a wide container row
+                  // that spans across the "Consumer Terms" / "Usage Policy" links.
                   return allNodes()
                       .filter { n ->
                           val r = boundsOf(n)
                           n.isVisibleToUser && !r.isEmpty &&
-                              (n.isCheckable || n.className?.toString()?.contains("CheckBox", ignoreCase = true) == true) &&
-                              r.top < limit
+                              r.top < limit &&
+                              r.width() <= screenW * 0.18f &&
+                              r.height() <= screenH * 0.10f &&
+                              (n.isCheckable || n.className?.toString()?.contains("CheckBox", ignoreCase = true) == true)
                       }
                       .minByOrNull { boundsOf(it).top }
               }
 
-              private suspend fun ensureTermsChecked(screenW: Int, screenH: Int): Boolean {
-                  for (attempt in 1..3) {
-                      val cb = findFirstTermsCheckbox(screenH)
-                      if (cb == null) {
-                          if (termsBlindTapped) return true
-                          val agreeNode = findBestNode { n ->
-                              n.isVisibleToUser && nodeTextMatchesContains(n, "I agree to Anthropic")
-                          } ?: return true
+              private fun findNarrowAgreeTextNode(): AccessibilityNodeInfo? {
+                  // Pick the tightest visible node containing "I agree to Anthropic"
+                  // (skip full-card wrappers that also hold the 2nd checkbox or links).
+                  return allNodes()
+                      .filter { n ->
+                          val r = boundsOf(n)
+                          n.isVisibleToUser && !r.isEmpty &&
+                              nodeTextMatchesContains(n, "I agree to Anthropic")
+                      }
+                      .minByOrNull { n ->
+                          val r = boundsOf(n)
+                          r.width().toLong() * r.height().toLong()
+                      }
+              }
+
+              private suspend fun ensureTermsChecked(screenW: Int, screenH: Int, claudePkg: String): Boolean {
+                  val xCandidates = floatArrayOf(0.122f, 0.115f, 0.130f, 0.108f)
+                  for (attempt in 1..4) {
+                      if (currentPkg() != claudePkg) {
+                          AutomatorState.log("Left Claude (Terms link opened); pressing Back")
+                          performGlobalAction(GLOBAL_ACTION_BACK)
+                          delay(900)
+                          continue
+                      }
+
+                      val cb = findFirstTermsCheckbox(screenW, screenH)
+                      if (cb != null) {
+                          if (cb.isChecked) {
+                              AutomatorState.log("First agreement checkbox confirmed checked")
+                              return true
+                          }
+                          val r = boundsOf(cb)
+                          AutomatorState.log("Found narrow checkbox at $r (attempt $attempt)")
+                          val clicked = if (cb.isClickable) {
+                              try { cb.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Throwable) { false }
+                          } else false
+                          if (clicked) {
+                              delay(600)
+                              if (currentPkg() != claudePkg) {
+                                  performGlobalAction(GLOBAL_ACTION_BACK)
+                                  delay(800)
+                              } else if (findFirstTermsCheckbox(screenW, screenH)?.isChecked == true ||
+                                  findExactContinueButton()?.isEnabled == true
+                              ) {
+                                  return true
+                              }
+                          }
+                          // Tap exact center of the narrow checkbox node
+                          tap(r.centerX().toFloat(), r.centerY().toFloat())
+                          delay(700)
+                          if (currentPkg() != claudePkg) {
+                              performGlobalAction(GLOBAL_ACTION_BACK)
+                              delay(800)
+                          } else if (findFirstTermsCheckbox(screenW, screenH)?.isChecked == true ||
+                              findExactContinueButton()?.isEnabled == true
+                          ) {
+                              return true
+                          }
+                      } else {
+                          val agreeNode = findNarrowAgreeTextNode() ?: return true
                           val ar = boundsOf(agreeNode)
                           if (ar.isEmpty) return false
-                          val cbX = (ar.left - screenW * 0.045f).coerceAtLeast(screenW * 0.12f)
-                          val cbY = ar.top + (ar.height() * 0.25f)
-                          AutomatorState.log("Tapping first agreement checkbox area at ($cbX, $cbY)")
+
+                          // Checkboxes sit in the left gutter (10.5%..14.0% of screen width),
+                          // strictly LEFT of the text block ("Consumer Terms" starts around 18.8%+).
+                          val textLeft = if (ar.left >= screenW * 0.16f) ar.left.toFloat() else (screenW * 0.185f)
+                          val rawX = textLeft - screenW * 0.062f
+                          val cbX = if (attempt == 1) {
+                              rawX.coerceIn(screenW * 0.105f, screenW * 0.140f)
+                          } else {
+                              screenW * xCandidates[(attempt - 1) % xCandidates.size]
+                          }
+                          // Line 1 ("I agree to Anthropic's") is at the very top of agreeNode;
+                          // stay in the top ~15% of the 3-line block so we never drop onto Line 2 ("Consumer Terms").
+                          val line1Offset = (screenH * 0.014f).coerceAtMost(ar.height() * 0.18f)
+                          val cbY = ar.top + line1Offset
+                          AutomatorState.log("Tapping checkbox gutter at ($cbX, $cbY) [agree=$ar]")
                           tap(cbX, cbY)
-                          termsBlindTapped = true
                           delay(700)
-                          return true
+                          if (currentPkg() != claudePkg) {
+                              AutomatorState.log("Terms link opened; pressing Back and retrying")
+                              performGlobalAction(GLOBAL_ACTION_BACK)
+                              delay(900)
+                          } else if (findExactContinueButton()?.isEnabled == true ||
+                              findFirstTermsCheckbox(screenW, screenH)?.isChecked == true
+                          ) {
+                              return true
+                          }
                       }
-                      if (cb.isChecked) {
-                          AutomatorState.log("First agreement checkbox confirmed checked")
-                          return true
-                      }
-                      AutomatorState.log("Checking first agreement checkbox (attempt $attempt)...")
-                      clickOrTapNode(cb)
-                      delay(700)
                   }
-                  return findFirstTermsCheckbox(screenH)?.isChecked == true
+                  return findFirstTermsCheckbox(screenW, screenH)?.isChecked == true ||
+                      findExactContinueButton()?.isEnabled == true
               }
 
               private fun findNameFieldNode(): AccessibilityNodeInfo? {
@@ -1904,6 +2138,7 @@ jobs:
                       if (!n.isVisibleToUser) return@findBestNode false
                       val r = boundsOf(n)
                       if (!isReasonableControlRect(r, sw, sh)) return@findBestNode false
+                      if (r.width() > sw * 0.35f || r.height() > sh * 0.14f) return@findBestNode false
                       if (r.bottom < sh * 0.72f || r.left > sw * 0.45f) return@findBestNode false
                       val desc = combinedNodeText(n)
                       desc.contains("settings", ignoreCase = true) ||
@@ -1912,16 +2147,23 @@ jobs:
                   }
                   if (labeled != null) return labeled
 
-                  // 2. Circular avatar button to the left of "+ New chat" at bottom of drawer
-                  val newChat = findBestNode { n ->
-                      n.isVisibleToUser && boundsOf(n).bottom > sh * 0.75f && nodeTextMatchesContains(n, "New chat")
-                  }
+                  // 2. Compact circular avatar button to the left of "+ New chat" pill at bottom of drawer
+                  val newChat = allNodes().filter { n ->
+                      val r = boundsOf(n)
+                      n.isVisibleToUser && !r.isEmpty &&
+                          r.bottom > sh * 0.75f &&
+                          r.width() < sw * 0.65f &&
+                          r.height() < sh * 0.14f &&
+                          nodeTextMatchesContains(n, "New chat")
+                  }.minByOrNull { boundsOf(it).width() * boundsOf(it).height() }
                   if (newChat != null) {
                       val nr = boundsOf(newChat)
                       val avatar = allNodes().filter { n ->
                           val r = boundsOf(n)
                           n.isVisibleToUser && isReasonableControlRect(r, sw, sh) &&
-                              r.right <= nr.left + 12 &&
+                              r.width() < sw * 0.24f &&
+                              r.height() < sh * 0.12f &&
+                              r.right <= nr.left + 20 &&
                               r.left < sw * 0.35f &&
                               abs(r.centerY() - nr.centerY()) < sh * 0.08f &&
                               (n.isClickable || (n.text?.toString()?.trim()?.length == 1))
@@ -1938,7 +2180,7 @@ jobs:
                       )
               } != null
 
-              private fun findRemoveFromDeviceCheckbox(screenH: Int): AccessibilityNodeInfo? {
+              private fun findRemoveFromDeviceCheckbox(screenW: Int, screenH: Int): AccessibilityNodeInfo? {
                   val label = findBestNode { n ->
                       n.isVisibleToUser && nodeTextMatchesContains(n, "Remove from this device")
                   }
@@ -1947,6 +2189,7 @@ jobs:
                       .filter { n ->
                           val r = boundsOf(n)
                           n.isVisibleToUser && !r.isEmpty &&
+                              r.width() <= screenW * 0.22f &&
                               (n.isCheckable || n.className?.toString()?.contains("CheckBox", ignoreCase = true) == true) &&
                               abs(r.centerY() - ly) < screenH * 0.09f
                       }
@@ -1956,23 +2199,33 @@ jobs:
               private suspend fun ensureRemoveFromDeviceChecked() {
                   val (sw, sh) = screenSize()
                   for (attempt in 1..3) {
-                      val cb = findRemoveFromDeviceCheckbox(sh)
+                      val cb = findRemoveFromDeviceCheckbox(sw, sh)
                       if (cb != null) {
                           if (cb.isChecked) {
                               AutomatorState.log("'Remove from this device' confirmed checked")
                               return
                           }
-                          AutomatorState.log("Ticking 'Remove from this device' (attempt $attempt)...")
-                          clickOrTapNode(cb)
+                          val r = boundsOf(cb)
+                          AutomatorState.log("Ticking 'Remove from this device' at $r (attempt $attempt)")
+                          if (cb.isClickable) {
+                              cb.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                              delay(400)
+                              if (findRemoveFromDeviceCheckbox(sw, sh)?.isChecked == true) return
+                          }
+                          tap(r.centerX().toFloat(), r.centerY().toFloat())
                           delay(600)
-                          if (findRemoveFromDeviceCheckbox(sh)?.isChecked == true) return
+                          if (findRemoveFromDeviceCheckbox(sw, sh)?.isChecked == true) return
                       } else {
                           val row = findBestNode { n ->
                               n.isVisibleToUser && nodeTextMatchesContains(n, "Remove from this device")
                           } ?: return
                           val rr = boundsOf(row)
-                          val cbX = (rr.left - sw * 0.05f).coerceAtLeast(sw * 0.14f)
-                          AutomatorState.log("Tapping 'Remove from this device' checkbox area at ($cbX, ${rr.centerY()})")
+                          val cbX = if (rr.left >= sw * 0.18f) {
+                              (rr.left - sw * 0.065f).coerceIn(sw * 0.11f, sw * 0.18f)
+                          } else {
+                              sw * 0.15f
+                          }
+                          AutomatorState.log("Tapping 'Remove from this device' checkbox at ($cbX, ${rr.centerY()})")
                           tap(cbX, rr.centerY().toFloat())
                           delay(600)
                           return
@@ -1994,7 +2247,6 @@ jobs:
                               abs(r.centerY() - cr.centerY()) < sh * 0.08f
                       }.minByOrNull { boundsOf(it).width() * boundsOf(it).height() }
                   }
-                  // Fallback: Sign out button in center dialog area
                   return allNodes().filter { n ->
                       if (!n.isVisibleToUser) return@filter false
                       val r = boundsOf(n)
@@ -2003,6 +2255,14 @@ jobs:
                           r.top > sh * 0.35f && r.bottom < sh * 0.80f
                   }.minByOrNull { boundsOf(it).top }
               }
+
+              private fun isSettingsScreenVisible(): Boolean = findBestNode { n ->
+                  n.isVisibleToUser && (
+                      nodeTextMatchesExact(n, "Settings") ||
+                          nodeTextMatchesExact(n, "Appearance") ||
+                          nodeTextMatchesExact(n, "Your Claude")
+                      )
+              } != null
 
               private suspend fun stepClaudeSignOut(claudePkg: String) {
                   if (currentPkg() != claudePkg) {
@@ -2013,69 +2273,126 @@ jobs:
 
                   val (sw, sh) = screenSize()
 
-                  // 1. Click hamburger icon to open drawer
-                  if (!isDrawerOpen()) {
-                      val ham = findHamburgerButton()
-                      if (ham != null) {
-                          AutomatorState.log("Clicking hamburger icon")
-                          clickOrTapNode(ham)
-                      } else {
-                          AutomatorState.log("Hamburger icon not exposed; tapping top-left")
-                          tap(sw * 0.09f, sh * 0.065f)
+                  // 1. Open drawer (if not already in Settings or Drawer)
+                  if (!isSettingsScreenVisible()) {
+                      for (openTry in 1..3) {
+                          if (isDrawerOpen()) break
+                          when (openTry) {
+                              1 -> {
+                                  val ham = findHamburgerButton()
+                                  if (ham != null) {
+                                      AutomatorState.log("Clicking hamburger icon (try $openTry)")
+                                      clickOrTapNode(ham)
+                                  } else {
+                                      AutomatorState.log("Tapping top-left hamburger area")
+                                      tap(sw * 0.085f, sh * 0.068f)
+                                  }
+                              }
+                              2 -> {
+                                  AutomatorState.log("Tapping top-left hamburger coordinates")
+                                  tap(sw * 0.085f, sh * 0.068f)
+                              }
+                              else -> {
+                                  AutomatorState.log("Swiping drawer open from left edge")
+                                  swipe(sw * 0.02f, sh * 0.50f, sw * 0.78f, sh * 0.50f, 300L)
+                              }
+                          }
+                          val opened = waitForBestNode(3_500) { n ->
+                              n.isVisibleToUser && (nodeTextMatchesExact(n, "Chats") || nodeTextMatchesExact(n, "Projects"))
+                          }
+                          if (opened != null || isDrawerOpen()) break
+                          delay(500)
                       }
-                      waitForBestNode(6_000) { n ->
-                          n.isVisibleToUser && (nodeTextMatchesExact(n, "Chats") || nodeTextMatchesExact(n, "Projects"))
+                      delay(500)
+
+                      // 2. Open Settings via bottom-left profile avatar
+                      for (profTry in 1..3) {
+                          if (isSettingsScreenVisible()) break
+                          val profileBtn = findDrawerProfileButton()
+                          if (profileBtn != null && profTry == 1) {
+                              AutomatorState.log("Clicking profile/settings icon at ${boundsOf(profileBtn)}")
+                              val r = boundsOf(profileBtn)
+                              tap(r.centerX().toFloat(), r.centerY().toFloat())
+                          } else {
+                              val newChat = allNodes().filter { n ->
+                                  val r = boundsOf(n)
+                                  n.isVisibleToUser && !r.isEmpty &&
+                                      r.bottom > sh * 0.75f && r.width() < sw * 0.65f &&
+                                      nodeTextMatchesContains(n, "New chat")
+                              }.minByOrNull { boundsOf(it).width() * boundsOf(it).height() }
+                              val py = newChat?.let { boundsOf(it).centerY().toFloat() } ?: (sh * 0.885f)
+                              AutomatorState.log("Tapping profile avatar fallback at (${sw * 0.115f}, $py)")
+                              tap(sw * 0.115f, py)
+                          }
+                          val settingsFound = waitForBestNode(4_500) { n ->
+                              n.isVisibleToUser && (
+                                  nodeTextMatchesExact(n, "Settings") ||
+                                      nodeTextMatchesExact(n, "Appearance")
+                                  )
+                          }
+                          if (settingsFound != null) break
+                          delay(500)
                       }
-                      delay(600)
                   }
 
-                  // 2. Click profile/settings icon at bottom-left of drawer
-                  val profileBtn = findDrawerProfileButton()
-                  if (profileBtn != null) {
-                      AutomatorState.log("Clicking Settings/Profile icon in drawer")
-                      clickOrTapNode(profileBtn)
-                  } else {
-                      val newChat = findBestNode { n ->
-                          n.isVisibleToUser && boundsOf(n).bottom > sh * 0.75f && nodeTextMatchesContains(n, "New chat")
-                      }
-                      val py = newChat?.let { boundsOf(it).centerY().toFloat() } ?: (sh * 0.89f)
-                      AutomatorState.log("Tapping profile avatar fallback at (${sw * 0.11f}, $py)")
-                      tap(sw * 0.11f, py)
-                  }
-
-                  waitForBestNode(10_000) { n ->
-                      n.isVisibleToUser && nodeTextMatchesExact(n, "Settings")
+                  waitForBestNode(5_000) { n ->
+                      n.isVisibleToUser && (
+                          nodeTextMatchesExact(n, "Settings") ||
+                              nodeTextMatchesExact(n, "Appearance")
+                          )
                   } ?: throw IllegalStateException("Claude Settings screen did not open")
-                  delay(700)
+                  delay(600)
 
-                  // 3. Scroll Settings to bottom until "Sign out" is visible
+                  // 3. Scroll Settings to bottom using real swipe gestures until "Sign out" is visible
                   var signOutRow: AccessibilityNodeInfo? = null
-                  for (scrolls in 0..12) {
-                      val candidate = findBestNode { n ->
+                  for (scrolls in 0..14) {
+                      val candidate = allNodes().filter { n ->
                           val r = boundsOf(n)
                           n.isVisibleToUser && isReasonableControlRect(r, sw, sh) &&
-                              r.bottom < sh * 0.93f &&
+                              r.top > sh * 0.12f && r.bottom < sh * 0.96f &&
                               nodeTextMatchesExact(n, "Sign out")
-                      }
+                      }.minByOrNull { boundsOf(it).width() * boundsOf(it).height() }
                       if (candidate != null) {
+                          val cr = boundsOf(candidate)
+                          if (cr.centerY() > sh * 0.88f && scrolls < 12) {
+                              swipe(sw * 0.5f, sh * 0.72f, sw * 0.5f, sh * 0.45f, 300L)
+                              delay(500)
+                              continue
+                          }
                           signOutRow = candidate
                           break
                       }
-                      scrollListDown()
-                      delay(700)
+                      AutomatorState.log("Scrolling Settings down (step ${scrolls + 1})...")
+                      swipe(sw * 0.5f, sh * 0.78f, sw * 0.5f, sh * 0.25f, 340L)
+                      delay(650)
                   }
                   if (signOutRow == null) throw IllegalStateException("'Sign out' button not found in Settings")
 
-                  AutomatorState.log("Clicking 'Sign out' in Settings")
-                  clickOrTapNode(signOutRow)
+                  val sr = boundsOf(signOutRow)
+                  AutomatorState.log("Tapping 'Sign out' row in Settings at $sr")
+                  tap(sr.centerX().toFloat(), sr.centerY().toFloat())
 
-                  // 4. Sign out dialog: tick "Remove from this device", then click "Sign out"
-                  waitForBestNode(8_000) { n ->
+                  // 4. Sign out dialog: tick "Remove from this device", then click red "Sign out"
+                  val dlg = waitForBestNode(5_000) { n ->
                       n.isVisibleToUser && (
                           nodeTextMatchesContains(n, "Remove from this device") ||
                               nodeTextMatchesExact(n, "Cancel")
                           )
-                  } ?: throw IllegalStateException("Sign out confirmation dialog did not appear")
+                  }
+                  if (dlg == null) {
+                      allNodes().firstOrNull { n ->
+                          n.isVisibleToUser && nodeTextMatchesExact(n, "Sign out")
+                      }?.let {
+                          val r2 = boundsOf(it)
+                          tap(r2.centerX().toFloat(), r2.centerY().toFloat())
+                      }
+                      waitForBestNode(6_000) { n ->
+                          n.isVisibleToUser && (
+                              nodeTextMatchesContains(n, "Remove from this device") ||
+                                  nodeTextMatchesExact(n, "Cancel")
+                              )
+                      } ?: throw IllegalStateException("Sign out confirmation dialog did not appear")
+                  }
                   delay(500)
 
                   ensureRemoveFromDeviceChecked()
@@ -2083,16 +2400,29 @@ jobs:
 
                   val confirmBtn = findDialogSignOutButton()
                       ?: throw IllegalStateException("Dialog 'Sign out' button not found")
-                  AutomatorState.log("Clicking 'Sign out' in confirmation dialog")
-                  clickOrTapNode(confirmBtn)
+                  val cbr = boundsOf(confirmBtn)
+                  AutomatorState.log("Tapping dialog 'Sign out' at $cbr")
+                  tap(cbr.centerX().toFloat(), cbr.centerY().toFloat())
 
-                  // Wait for login screen to confirm sign-out finished
-                  waitForBestNode(15_000) { n ->
+                  val signedOut = waitForBestNode(12_000) { n ->
                       n.isVisibleToUser && (
                           nodeTextMatchesContains(n, "The AI for problem solvers") ||
                               nodeTextMatchesContains(n, "Enter your email") ||
                               nodeTextMatchesContains(n, "Continue with Google")
                           )
+                  }
+                  if (signedOut == null && isSignOutDialogVisible()) {
+                      findDialogSignOutButton()?.let {
+                          val r3 = boundsOf(it)
+                          tap(r3.centerX().toFloat(), r3.centerY().toFloat())
+                      }
+                      waitForBestNode(10_000) { n ->
+                          n.isVisibleToUser && (
+                              nodeTextMatchesContains(n, "The AI for problem solvers") ||
+                                  nodeTextMatchesContains(n, "Enter your email") ||
+                                  nodeTextMatchesContains(n, "Continue with Google")
+                              )
+                      }
                   }
                   delay(700)
                   closeCurrentAppFromRecents()
@@ -2466,6 +2796,7 @@ jobs:
           import androidx.activity.compose.setContent
           import androidx.activity.enableEdgeToEdge
           import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
           import androidx.compose.foundation.isSystemInDarkTheme
           import androidx.compose.foundation.layout.Arrangement
           import androidx.compose.foundation.layout.Column
@@ -2485,6 +2816,7 @@ jobs:
           import androidx.compose.material3.Button
           import androidx.compose.material3.ButtonDefaults
           import androidx.compose.material3.Card
+          import androidx.compose.material3.CardDefaults
           import androidx.compose.material3.LinearProgressIndicator
           import androidx.compose.material3.MaterialTheme
           import androidx.compose.material3.OutlinedButton
@@ -2827,6 +3159,9 @@ jobs:
               }
 
               var tab by remember { mutableIntStateOf(0) }
+              var mode by remember { mutableIntStateOf(0) } // 0 = Sign up, 1 = Sign in
+              var signInEmail by remember { mutableStateOf(AutomatorState.loadSignInEmail(ctx)) }
+              var newEmailInput by remember { mutableStateOf("") }
               var countText by remember { mutableStateOf(initial.accountCount.toString()) }
               var claudePkg by remember { mutableStateOf(initial.claudePackage) }
               var duckPkg by remember { mutableStateOf(initial.duckPackage) }
@@ -2867,7 +3202,7 @@ jobs:
                       verticalAlignment = Alignment.CenterVertically
                   ) {
                       Text(
-                          "Claude Automator",
+                          "Claude Automator v1.2",
                           style = MaterialTheme.typography.headlineSmall,
                           fontWeight = FontWeight.SemiBold,
                           modifier = Modifier.weight(1f)
@@ -2877,7 +3212,7 @@ jobs:
 
                   TabRow(selectedTabIndex = tab) {
                       Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Automator") })
-                      Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Saved Emails (${savedEmails.size})") })
+                      Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Emails (${savedEmails.size})") })
                   }
 
                   if (tab == 0) {
@@ -2888,12 +3223,95 @@ jobs:
                               .verticalScroll(rememberScrollState()),
                           verticalArrangement = Arrangement.spacedBy(12.dp)
                       ) {
-                          NumberStepper("How many accounts", countText.toIntOrNull() ?: 1) { n ->
-                              countText = n.toString()
-                              AutomatorState.saveCount(ctx, n)
+                          Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                              if (mode == 0) {
+                                  Button(onClick = { mode = 0 }, modifier = Modifier.weight(1f)) { Text("Sign up") }
+                                  OutlinedButton(onClick = { mode = 1 }, modifier = Modifier.weight(1f)) { Text("Sign in") }
+                              } else {
+                                  OutlinedButton(onClick = { mode = 0 }, modifier = Modifier.weight(1f)) { Text("Sign up") }
+                                  Button(onClick = { mode = 1 }, modifier = Modifier.weight(1f)) { Text("Sign in") }
+                              }
                           }
 
-                          val setupOk = serviceConnected && claudeOk && duckOk && gmailOk
+                          if (mode == 0) {
+                              NumberStepper("How many accounts", countText.toIntOrNull() ?: 1) { n ->
+                                  countText = n.toString()
+                                  AutomatorState.saveCount(ctx, n)
+                              }
+                          } else {
+                              Card(Modifier.fillMaxWidth()) {
+                                  Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                      Text("Selected email to Sign In", style = MaterialTheme.typography.titleSmall)
+                                      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                          OutlinedTextField(
+                                              value = signInEmail,
+                                              onValueChange = {
+                                                  signInEmail = it
+                                                  AutomatorState.saveSignInEmail(ctx, it.trim())
+                                              },
+                                              label = { Text("Email address") },
+                                              singleLine = true,
+                                              modifier = Modifier.weight(1f)
+                                          )
+                                          OutlinedButton(onClick = {
+                                              val trimmed = signInEmail.trim()
+                                              if (trimmed.contains("@")) {
+                                                  AutomatorState.addSavedEmail(ctx, trimmed)
+                                                  Toast.makeText(ctx, "Saved to list", Toast.LENGTH_SHORT).show()
+                                              }
+                                          }) { Text("Save") }
+                                      }
+                                      if (savedEmails.isNotEmpty()) {
+                                          Text("Tap an email from your saved list to select it:", style = MaterialTheme.typography.bodySmall)
+                                          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                              savedEmails.forEach { item ->
+                                                  val selected = signInEmail.trim().equals(item.email, ignoreCase = true)
+                                                  Card(
+                                                      modifier = Modifier
+                                                          .fillMaxWidth()
+                                                          .clickable {
+                                                              signInEmail = item.email
+                                                              AutomatorState.saveSignInEmail(ctx, item.email)
+                                                          },
+                                                      colors = CardDefaults.cardColors(
+                                                          containerColor = if (selected) {
+                                                              MaterialTheme.colorScheme.primaryContainer
+                                                          } else {
+                                                              MaterialTheme.colorScheme.surface
+                                                          }
+                                                      )
+                                                  ) {
+                                                      Row(
+                                                          Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                          verticalAlignment = Alignment.CenterVertically
+                                                      ) {
+                                                          Text(
+                                                              if (selected) "✓  ${item.email}" else item.email,
+                                                              fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                              maxLines = 1,
+                                                              overflow = TextOverflow.Ellipsis,
+                                                              modifier = Modifier.weight(1f)
+                                                          )
+                                                      }
+                                                  }
+                                              }
+                                          }
+                                      } else {
+                                          Text(
+                                              "No saved emails yet. Type an email above & tap Save, or add emails in the Emails tab.",
+                                              style = MaterialTheme.typography.bodySmall,
+                                              color = MaterialTheme.colorScheme.onSurfaceVariant
+                                          )
+                                      }
+                                  }
+                              }
+                          }
+
+                          val setupOk = if (mode == 0) {
+                              serviceConnected && claudeOk && duckOk && gmailOk
+                          } else {
+                              serviceConnected && claudeOk && gmailOk
+                          }
                           if (!setupOk) {
                               Text(
                                   "Setup incomplete. Open Settings above to check permissions and installed apps.",
@@ -2902,9 +3320,10 @@ jobs:
                               )
                           }
 
+                          val canStart = setupOk && !isRunning && (mode == 0 || signInEmail.trim().contains("@"))
                           Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                               Button(
-                                  enabled = setupOk && !isRunning,
+                                  enabled = canStart,
                                   onClick = {
                                       val cfg = AutomationConfig(
                                           accountCount = countText.toIntOrNull()?.coerceAtLeast(1) ?: 1,
@@ -2912,10 +3331,13 @@ jobs:
                                           duckPackage = duckPkg.ifBlank { "com.duckduckgo.mobile.android" },
                                           gmailPackage = gmailPkg.ifBlank { AutomatorState.detectGmailPackage(ctx) }
                                       )
-                                      AutomatorState.serviceInstance?.startAutomation(cfg)
+                                      AutomatorState.serviceInstance?.startAutomation(
+                                          cfg,
+                                          signInEmail = if (mode == 1) signInEmail.trim() else null
+                                      )
                                   },
                                   modifier = Modifier.weight(1f)
-                              ) { Text("Start") }
+                              ) { Text(if (mode == 0) "Start Sign Up" else "Start Sign In") }
 
                               Button(
                                   enabled = isRunning,
@@ -2924,6 +3346,20 @@ jobs:
                                   modifier = Modifier.weight(1f)
                               ) { Text("Stop") }
                           }
+
+                          OutlinedButton(
+                              enabled = serviceConnected && claudeOk && !isRunning,
+                              onClick = {
+                                  val cfg = AutomationConfig(
+                                      accountCount = 1,
+                                      claudePackage = claudePkg.ifBlank { "com.anthropic.claude" },
+                                      duckPackage = duckPkg.ifBlank { "com.duckduckgo.mobile.android" },
+                                      gmailPackage = gmailPkg.ifBlank { AutomatorState.detectGmailPackage(ctx) }
+                                  )
+                                  AutomatorState.serviceInstance?.startSignOutOnly(cfg)
+                              },
+                              modifier = Modifier.fillMaxWidth()
+                          ) { Text("Sign Out Current Claude Account") }
 
                           Text("Status: $status", style = MaterialTheme.typography.titleSmall)
 
@@ -2958,6 +3394,49 @@ jobs:
                               .padding(16.dp),
                           verticalArrangement = Arrangement.spacedBy(10.dp)
                       ) {
+                          Card(Modifier.fillMaxWidth()) {
+                              Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                  Text("Add email(s) to list", style = MaterialTheme.typography.titleSmall)
+                                  OutlinedTextField(
+                                      value = newEmailInput,
+                                      onValueChange = { newEmailInput = it },
+                                      label = { Text("Type or paste email(s)") },
+                                      modifier = Modifier.fillMaxWidth(),
+                                      maxLines = 3
+                                  )
+                                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                      Button(
+                                          enabled = newEmailInput.contains("@"),
+                                          onClick = {
+                                              val added = AutomatorState.addSavedEmailsBulk(ctx, newEmailInput)
+                                              newEmailInput = ""
+                                              Toast.makeText(
+                                                  ctx,
+                                                  if (added > 0) "Saved $added email(s)" else "Email already in list",
+                                                  Toast.LENGTH_SHORT
+                                              ).show()
+                                          },
+                                          modifier = Modifier.weight(1f)
+                                      ) { Text("Add & Save") }
+                                      OutlinedButton(
+                                          onClick = {
+                                              val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                              val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim()
+                                              if (!clip.isNullOrBlank()) {
+                                                  val added = AutomatorState.addSavedEmailsBulk(ctx, clip)
+                                                  if (added > 0) {
+                                                      Toast.makeText(ctx, "Pasted & saved $added email(s)", Toast.LENGTH_SHORT).show()
+                                                  } else {
+                                                      newEmailInput = clip
+                                                  }
+                                              }
+                                          },
+                                          modifier = Modifier.weight(1f)
+                                      ) { Text("Paste & Save") }
+                                  }
+                              }
+                          }
+
                           Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                               OutlinedButton(
                                   enabled = savedEmails.isNotEmpty(),
@@ -2981,7 +3460,7 @@ jobs:
                               ) {
                                   Text("No saved emails yet.", style = MaterialTheme.typography.bodyLarge)
                                   Text(
-                                      "Created accounts will be saved here automatically.",
+                                      "Add emails above or create accounts in Sign up mode.",
                                       style = MaterialTheme.typography.bodySmall,
                                       color = MaterialTheme.colorScheme.onSurfaceVariant
                                   )
@@ -2993,32 +3472,51 @@ jobs:
                               ) {
                                   itemsIndexed(savedEmails, key = { _, item -> item.email }) { idx, item ->
                                       Card(Modifier.fillMaxWidth()) {
-                                          Row(
-                                              Modifier.padding(12.dp),
-                                              verticalAlignment = Alignment.CenterVertically,
-                                              horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                          ) {
-                                              Column(Modifier.weight(1f)) {
-                                                  Text(
-                                                      "#${savedEmails.size - idx}  ${item.email}",
-                                                      style = MaterialTheme.typography.bodyMedium,
-                                                      fontWeight = FontWeight.Medium,
-                                                      maxLines = 1,
-                                                      overflow = TextOverflow.Ellipsis
-                                                  )
+                                          Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                              Text(
+                                                  "#${savedEmails.size - idx}  ${item.email}",
+                                                  style = MaterialTheme.typography.bodyMedium,
+                                                  fontWeight = FontWeight.Medium,
+                                                  maxLines = 1,
+                                                  overflow = TextOverflow.Ellipsis
+                                              )
+                                              Row(
+                                                  Modifier.fillMaxWidth(),
+                                                  verticalAlignment = Alignment.CenterVertically,
+                                                  horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                              ) {
                                                   if (item.createdAt > 0L) {
                                                       Text(
                                                           dateFmt.format(Date(item.createdAt)),
                                                           style = MaterialTheme.typography.bodySmall,
-                                                          color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                          color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                          modifier = Modifier.weight(1f)
                                                       )
+                                                  } else {
+                                                      Spacer(Modifier.weight(1f))
                                                   }
-                                              }
-                                              OutlinedButton(onClick = { copyText(ctx, item.email, "email") }) {
-                                                  Text("Copy")
-                                              }
-                                              TextButton(onClick = { AutomatorState.removeSavedEmail(ctx, item.email) }) {
-                                                  Text("Del", color = MaterialTheme.colorScheme.error)
+                                                  Button(
+                                                      enabled = serviceConnected && claudeOk && gmailOk && !isRunning,
+                                                      onClick = {
+                                                          signInEmail = item.email
+                                                          AutomatorState.saveSignInEmail(ctx, item.email)
+                                                          mode = 1
+                                                          tab = 0
+                                                          val cfg = AutomationConfig(
+                                                              accountCount = 1,
+                                                              claudePackage = claudePkg.ifBlank { "com.anthropic.claude" },
+                                                              duckPackage = duckPkg.ifBlank { "com.duckduckgo.mobile.android" },
+                                                              gmailPackage = gmailPkg.ifBlank { AutomatorState.detectGmailPackage(ctx) }
+                                                          )
+                                                          AutomatorState.serviceInstance?.startAutomation(cfg, signInEmail = item.email)
+                                                      }
+                                                  ) { Text("Sign in") }
+                                                  OutlinedButton(onClick = { copyText(ctx, item.email, "email") }) {
+                                                      Text("Copy")
+                                                  }
+                                                  TextButton(onClick = { AutomatorState.removeSavedEmail(ctx, item.email) }) {
+                                                      Text("Del", color = MaterialTheme.colorScheme.error)
+                                                  }
                                               }
                                           }
                                       }
