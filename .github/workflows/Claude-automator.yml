@@ -569,7 +569,6 @@ jobs:
               private var overlayStatusText: TextView? = null
 
               private val duckRegex = Regex("""\b([a-zA-Z0-9]+-[a-zA-Z0-9]+-[a-zA-Z0-9]+)@duck\.com\b""")
-              private val otpRegex = Regex("""\b(\d{6})\b""")
               private val ignoredDuckEmails = mutableSetOf("maklubaten@duck.com")
 
               private var termsBlindTapped = false
@@ -2763,7 +2762,8 @@ jobs:
                   AndroidView(
                       factory = { context ->
                           WebView(context).apply {
-                              wipeWebViewData(this)
+                              val wv = this
+                              wipeWebViewData(wv)
                               settings.apply {
                                   javaScriptEnabled = true
                                   domStorageEnabled = true
@@ -2776,7 +2776,7 @@ jobs:
                               }
                               CookieManager.getInstance().apply {
                                   setAcceptCookie(true)
-                                  setAcceptThirdPartyCookies(this@apply, true)
+                                  setAcceptThirdPartyCookies(wv, true)
                               }
                               webChromeClient = object : android.webkit.WebChromeClient() {
                                   override fun onProgressChanged(view: WebView?, newProgress: Int) {
