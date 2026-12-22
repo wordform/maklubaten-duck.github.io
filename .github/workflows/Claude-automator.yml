@@ -5,7 +5,7 @@ name: Build Claude Automator APK
 #   1. DuckDuckGo (@duck.com) address generation
 #   2. Enter email in com.anthropic.claude
 #   3. Gmail magic-link copy
-#   4. Chrome Incognito magic-link open -> extract & Copy code (6-digit OTP)
+#   4. Built-in Incognito WebView magic-link open -> extract 6-digit OTP
 #   5. Paste OTP in com.anthropic.claude
 #   6. Complete 4 onboarding screens (Agreement, Name, Improve AI, Stay on Free)
 #   7. Save created email in the app, open drawer -> profile/settings -> Sign out
@@ -143,17 +143,14 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
               <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
               <queries>
                   <package android:name="com.anthropic.claude" />
                   <package android:name="com.duckduckgo.mobile.android" />
                   <package android:name="com.google.android.gm" />
                   <package android:name="com.android.google.gm" />
-                  <package android:name="com.android.chrome" />
-                  <package android:name="com.chrome.beta" />
-                  <package android:name="com.chrome.dev" />
-                  <package android:name="com.brave.browser" />
-                  <package android:name="org.mozilla.focus" />
               </queries>
 
               <application
@@ -217,7 +214,7 @@ jobs:
           cat > 'app/src/main/res/values/strings.xml' <<'EOF_FILE'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <string name="service_description">Automates DuckDuckGo email generation, Gmail magic-link extraction, Chrome Incognito OTP retrieval, and sign-up + sign-out in com.anthropic.claude.</string>
+              <string name="service_description">Automates DuckDuckGo email generation, Gmail magic-link extraction, built-in Incognito WebView OTP retrieval, and sign-up + sign-out in com.anthropic.claude.</string>
           </resources>
           EOF_FILE
 
@@ -344,8 +341,7 @@ jobs:
               val accountCount: Int = 1,
               val claudePackage: String = "com.anthropic.claude",
               val duckPackage: String = "com.duckduckgo.mobile.android",
-              val gmailPackage: String = "com.google.android.gm",
-              val browserPackage: String = "com.android.chrome"
+              val gmailPackage: String = "com.google.android.gm"
           )
 
           data class SavedEmail(
@@ -373,7 +369,39 @@ jobs:
               private val _savedEmails = MutableStateFlow<List<SavedEmail>>(emptyList())
               val savedEmails: StateFlow<List<SavedEmail>> = _savedEmails
 
+              private val _webOtpReq = MutableStateFlow(0)
+              val webOtpReq: StateFlow<Int> = _webOtpReq
+
+              private val _webOtpDone = MutableStateFlow(0)
+              val webOtpDoneFlow: StateFlow<Int> = _webOtpDone
+              val webOtpDone: Int get() = _webOtpDone.value
+
+              @Volatile var webOtpResult: String? = null
+              @Volatile var webOtpError: String? = null
+
               var serviceInstance: AutomationService? = null
+
+              fun requestWebOtp(): Int {
+                  webOtpResult = null
+                  webOtpError = null
+                  val next = _webOtpReq.value + 1
+                  _webOtpReq.value = next
+                  return next
+              }
+
+              fun finishWebOtp(reqId: Int, otp: String?, error: String? = null) {
+                  if (reqId > _webOtpDone.value) {
+                      webOtpResult = otp
+                      webOtpError = error
+                      _webOtpDone.value = reqId
+                  }
+              }
+
+              fun cancelWebOtp() {
+                  webOtpResult = null
+                  webOtpError = "Cancelled"
+                  _webOtpDone.value = _webOtpReq.value
+              }
 
               fun setServiceConnected(connected: Boolean) {
                   _serviceConnected.value = connected
@@ -406,15 +434,6 @@ jobs:
                   return "com.google.android.gm"
               }
 
-              fun detectBrowserPackage(ctx: Context): String {
-                  val pm = ctx.packageManager
-                  val candidates = listOf("com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.brave.browser")
-                  for (pkg in candidates) {
-                      if (pm.getLaunchIntentForPackage(pkg) != null) return pkg
-                  }
-                  return "com.android.chrome"
-              }
-
               fun loadConfig(ctx: Context): AutomationConfig {
                   val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                   loadSavedEmails(ctx)
@@ -422,8 +441,7 @@ jobs:
                       accountCount = sp.getInt("account_count", 1).coerceAtLeast(1),
                       claudePackage = sp.getString("claude_pkg", "com.anthropic.claude") ?: "com.anthropic.claude",
                       duckPackage = sp.getString("duck_pkg", "com.duckduckgo.mobile.android") ?: "com.duckduckgo.mobile.android",
-                      gmailPackage = sp.getString("gmail_pkg", null) ?: detectGmailPackage(ctx),
-                      browserPackage = sp.getString("browser_pkg", null) ?: detectBrowserPackage(ctx)
+                      gmailPackage = sp.getString("gmail_pkg", null) ?: detectGmailPackage(ctx)
                   )
               }
 
@@ -433,7 +451,6 @@ jobs:
                       .putString("claude_pkg", cfg.claudePackage)
                       .putString("duck_pkg", cfg.duckPackage)
                       .putString("gmail_pkg", cfg.gmailPackage)
-                      .putString("browser_pkg", cfg.browserPackage)
                       .apply()
               }
 
@@ -443,12 +460,11 @@ jobs:
                       .apply()
               }
 
-              fun savePackages(ctx: Context, claude: String, duck: String, gmail: String, browser: String) {
+              fun savePackages(ctx: Context, claude: String, duck: String, gmail: String) {
                   ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                       .putString("claude_pkg", claude)
                       .putString("duck_pkg", duck)
                       .putString("gmail_pkg", gmail)
-                      .putString("browser_pkg", browser)
                       .apply()
               }
 
@@ -701,6 +717,7 @@ jobs:
               fun stopAutomation(reason: String = "Stopped") {
                   job?.cancel()
                   job = null
+                  AutomatorState.cancelWebOtp()
                   AutomatorState.setRunning(false)
                   AutomatorState.updateStatus(reason)
                   setOverlayText(reason, false)
@@ -713,10 +730,8 @@ jobs:
 
               private suspend fun recoverCleanState(cfg: AutomationConfig) {
                   termsBlindTapped = false
-                  launchApp(cfg.browserPackage)
-                  delay(1000)
-                  closeCurrentAppFromRecents()
-                  delay(600)
+                  AutomatorState.cancelWebOtp()
+                  delay(500)
                   launchApp(cfg.claudePackage)
                   delay(2000)
                   if (isClaudeHomeVisible()) {
@@ -740,8 +755,8 @@ jobs:
                   setStatus("$tag Gmail: copy magic link")
                   stepGmailCopyMagicLink(cfg.gmailPackage, email)
 
-                  setStatus("$tag Incognito: get OTP")
-                  val otpCode = stepChromeIncognitoGetOtp(cfg.browserPackage)
+                  setStatus("$tag WebView: get OTP")
+                  val otpCode = stepWebViewIncognitoGetOtp()
 
                   setStatus("$tag Claude: paste OTP")
                   stepClaudeEnterOtp(cfg.claudePackage, otpCode)
@@ -1475,200 +1490,30 @@ jobs:
               }
 
               // ------------------------------------------------------------------
-              // STEP 4: Chrome Incognito - Open magic link & get 6-digit OTP
+              // STEP 4: Built-in Incognito WebView - Open magic link & get 6-digit OTP
               // ------------------------------------------------------------------
-              private fun findBrowserMenuButton(): AccessibilityNodeInfo? {
-                  val (sw, sh) = screenSize()
-                  return findBestNode { n ->
-                      if (!n.isVisibleToUser) return@findBestNode false
-                      val r = boundsOf(n)
-                      if (!isReasonableControlRect(r, sw, sh)) return@findBestNode false
-                      val id = n.viewIdResourceName ?: ""
-                      val desc = n.contentDescription?.toString() ?: ""
-                      (r.top < sh * 0.20f && r.right > sw * 0.75f) && (
-                          id.contains("menu_button", ignoreCase = true) ||
-                              desc.contains("More options", ignoreCase = true) ||
-                              desc.contains("Customize and control", ignoreCase = true)
-                          )
-                  }
-              }
+              private suspend fun stepWebViewIncognitoGetOtp(): String? {
+                  AutomatorState.log("Opening built-in Incognito WebView for magic link...")
+                  val reqId = AutomatorState.requestWebOtp()
+                  launchApp(packageName)
 
-              private fun findBrowserUrlBar(): AccessibilityNodeInfo? {
-                  val (sw, sh) = screenSize()
-                  return findBestNode { n ->
-                      if (!n.isVisibleToUser) return@findBestNode false
-                      val r = boundsOf(n)
-                      if (!isReasonableControlRect(r, sw, sh)) return@findBestNode false
-                      if (r.top > sh * 0.45f) return@findBestNode false
-                      val id = n.viewIdResourceName ?: ""
-                      val txt = combinedNodeText(n)
-                      id.contains("url_bar", ignoreCase = true) ||
-                          id.contains("search_box_text", ignoreCase = true) ||
-                          txt.contains("Search or type URL", ignoreCase = true) ||
-                          txt.contains("Search or type web address", ignoreCase = true) ||
-                          (n.isEditable && n.className?.toString()?.contains("EditText", ignoreCase = true) == true)
-                  }
-              }
-
-              private fun extractVisibleOtpCode(): String? {
-                  val (_, sh) = screenSize()
-                  val topCut = (sh * 0.12f).toInt()
-                  // Prefer standalone 6-digit node first
-                  for (n in allNodes()) {
-                      if (!n.isVisibleToUser) continue
-                      val r = boundsOf(n)
-                      if (r.isEmpty || r.top < topCut) continue
-                      val t = n.text?.toString()?.trim() ?: ""
-                      if (Regex("""^\d{6}$""").matches(t)) return t
-                  }
-                  // Fallback: 6-digit token in any visible body node
-                  for (n in allNodes()) {
-                      if (!n.isVisibleToUser) continue
-                      val r = boundsOf(n)
-                      if (r.isEmpty || r.top < topCut) continue
-                      val txt = combinedNodeText(n)
-                      if (txt.contains("@") || txt.contains("http", ignoreCase = true)) continue
-                      val m = otpRegex.find(txt)
-                      if (m != null) return m.groupValues[1]
-                  }
-                  return null
-              }
-
-              private suspend fun stepChromeIncognitoGetOtp(browserPkg: String): String? {
-                  // Close browser from recents first so no leftover tabs/dialogs interfere
-                  launchApp(browserPkg)
-                  delay(1300)
-                  closeCurrentAppFromRecents()
-                  delay(800)
-
-                  AutomatorState.log("Launching browser ($browserPkg) for new Incognito tab...")
-                  launchApp(browserPkg)
-                  delay(2200)
-
-                  // Dismiss any one-time Chrome prompt if visible
-                  findBestNode { n ->
-                      n.isVisibleToUser && (
-                          nodeTextMatchesExact(n, "No thanks") ||
-                              nodeTextMatchesExact(n, "Use without an account")
-                          )
-                  }?.let {
-                      clickOrTapNode(it)
-                      delay(900)
-                  }
-
-                  val menuBtn = waitForBestNode(10_000) { n ->
-                      val (sw, sh) = screenSize()
-                      val r = boundsOf(n)
-                      n.isVisibleToUser && isReasonableControlRect(r, sw, sh) && (
-                          (n.viewIdResourceName ?: "").contains("menu_button", ignoreCase = true) ||
-                              nodeTextMatchesContains(n, "More options") ||
-                              nodeTextMatchesContains(n, "Customize and control")
-                          )
-                  } ?: findBrowserMenuButton()
-                      ?: throw IllegalStateException("Browser 3-dot menu button not found")
-
-                  clickOrTapNode(menuBtn)
-                  delay(900)
-
-                  val incogItem = waitForBestNode(6_000) { n ->
-                      n.isVisibleToUser && (
-                          nodeTextMatchesContains(n, "New Incognito tab") ||
-                              nodeTextMatchesContains(n, "New private tab") ||
-                              nodeTextMatchesContains(n, "Incognito tab")
-                          )
-                  } ?: throw IllegalStateException("'New Incognito tab' option not found in browser menu")
-
-                  clickOrTapNode(incogItem)
-                  delay(1400)
-
-                  // Focus URL bar in the new Incognito tab
-                  var urlBar = waitForBestNode(8_000) { n ->
-                      val (sw, sh) = screenSize()
-                      val r = boundsOf(n)
-                      n.isVisibleToUser && isReasonableControlRect(r, sw, sh) && r.top < sh * 0.45f && (
-                          (n.viewIdResourceName ?: "").contains("url_bar", ignoreCase = true) ||
-                              (n.viewIdResourceName ?: "").contains("search_box_text", ignoreCase = true) ||
-                              nodeTextMatchesContains(n, "Search or type")
-                          )
-                  } ?: findBrowserUrlBar()
-                      ?: throw IllegalStateException("Browser URL bar not found in Incognito tab")
-
-                  clickOrTapNode(urlBar)
-                  delay(700)
-
-                  // Re-find the active editable url_bar after tapping search box
-                  urlBar = waitForActiveInput(3_000) ?: findBrowserUrlBar() ?: urlBar
-
-                  // Paste magic link from clipboard (placed there by Gmail "Copy link")
-                  val pasted = urlBar.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                  delay(600)
-                  val barText = fieldText(urlBar)
-                  if (pasted && (barText.contains("http", ignoreCase = true) || barText.contains("claude", ignoreCase = true))) {
-                      AutomatorState.log("Pasted magic link into Incognito URL bar")
-                      pressKeyboardEnter(focusedInput() ?: urlBar)
-                  } else {
-                      // Check Chrome's "Link you copied" suggestion chip (tapping it navigates immediately)
-                      val copiedChip = findBestNode { n ->
-                          n.isVisibleToUser && nodeTextMatchesContains(n, "Link you copied")
-                      }
-                      if (copiedChip != null) {
-                          AutomatorState.log("Tapping Chrome 'Link you copied' suggestion")
-                          clickOrTapNode(copiedChip)
-                      } else {
-                          // Fallback: long-press URL bar and click Paste, then press Enter
-                          val ur = boundsOf(urlBar)
-                          if (!ur.isEmpty) {
-                              longPress(ur.centerX().toFloat(), ur.centerY().toFloat(), 750L)
-                              delay(700)
-                              findBestNode { n -> n.isVisibleToUser && nodeTextMatchesExact(n, "Paste") }?.let {
-                                  clickOrTapNode(it)
-                                  delay(500)
-                              }
-                          }
-                          pressKeyboardEnter(focusedInput() ?: findBrowserUrlBar() ?: urlBar)
-                      }
-                  }
-
-                  // Wait for "Use verification code to continue" / "Copy code" page
-                  AutomatorState.log("Waiting for verification code page in Incognito...")
-                  val deadline = System.currentTimeMillis() + 60_000
-                  var otpCode: String? = null
-                  var copyBtn: AccessibilityNodeInfo? = null
+                  val deadline = System.currentTimeMillis() + 120_000
                   while (System.currentTimeMillis() < deadline) {
-                      copyBtn = findBestNode { n ->
-                          n.isVisibleToUser && (
-                              nodeTextMatchesExact(n, "Copy code") ||
-                                  nodeTextMatchesContains(n, "Copy code")
-                              )
+                      if (AutomatorState.webOtpDone >= reqId) {
+                          val err = AutomatorState.webOtpError
+                          val otp = AutomatorState.webOtpResult
+                          if (!err.isNullOrBlank()) throw IllegalStateException(err)
+                          if (!otp.isNullOrBlank()) {
+                              copyToClipboard(otp)
+                              AutomatorState.log("Got OTP from Incognito WebView: $otp")
+                              return otp
+                          }
+                          throw IllegalStateException("Incognito WebView closed without an OTP code")
                       }
-                      otpCode = extractVisibleOtpCode()
-                      if (copyBtn != null && otpCode != null) break
-                      if (otpCode != null && findBestNode {
-                              it.isVisibleToUser && nodeTextMatchesContains(it, "verification code")
-                          } != null
-                      ) {
-                          break
-                      }
-                      delay(500)
+                      delay(300)
                   }
-
-                  if (copyBtn == null && otpCode == null) {
-                      throw IllegalStateException("OTP code page did not appear in Incognito browser")
-                  }
-
-                  if (copyBtn != null) {
-                      AutomatorState.log("Clicking 'Copy code' (OTP=${otpCode ?: "from button"})")
-                      clickOrTapNode(copyBtn)
-                      delay(700)
-                  } else if (otpCode != null) {
-                      copyToClipboard(otpCode)
-                      AutomatorState.log("Copied extracted OTP code: $otpCode")
-                      delay(400)
-                  }
-
-                  // Close Chrome from recents so Incognito session is wiped clean
-                  closeCurrentAppFromRecents()
-                  return otpCode
+                  AutomatorState.cancelWebOtp()
+                  throw IllegalStateException("Timed out waiting for OTP in Incognito WebView")
               }
 
               // ------------------------------------------------------------------
@@ -2601,6 +2446,7 @@ jobs:
           cat > 'app/src/main/java/com/personal/claudeautomator/MainActivity.kt' <<'EOF_FILE'
           package com.personal.claudeautomator
 
+          import android.annotation.SuppressLint
           import android.content.ClipData
           import android.content.ClipboardManager
           import android.content.Context
@@ -2609,8 +2455,15 @@ jobs:
           import android.os.Bundle
           import android.os.PowerManager
           import android.provider.Settings
+          import android.webkit.CookieManager
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebSettings
+          import android.webkit.WebStorage
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
           import android.widget.Toast
           import androidx.activity.ComponentActivity
+          import androidx.activity.compose.BackHandler
           import androidx.activity.compose.setContent
           import androidx.activity.enableEdgeToEdge
           import androidx.compose.foundation.background
@@ -2633,6 +2486,7 @@ jobs:
           import androidx.compose.material3.Button
           import androidx.compose.material3.ButtonDefaults
           import androidx.compose.material3.Card
+          import androidx.compose.material3.LinearProgressIndicator
           import androidx.compose.material3.MaterialTheme
           import androidx.compose.material3.OutlinedButton
           import androidx.compose.material3.OutlinedTextField
@@ -2662,6 +2516,7 @@ jobs:
           import androidx.compose.ui.text.style.TextOverflow
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
+          import androidx.compose.ui.viewinterop.AndroidView
           import kotlinx.coroutines.delay
           import java.text.SimpleDateFormat
           import java.util.Date
@@ -2769,6 +2624,184 @@ jobs:
               )
           }
 
+          private fun wipeWebViewData(wv: WebView?) {
+              try {
+                  CookieManager.getInstance().removeAllCookies(null)
+                  CookieManager.getInstance().flush()
+              } catch (_: Throwable) {
+              }
+              try {
+                  WebStorage.getInstance().deleteAllData()
+              } catch (_: Throwable) {
+              }
+              try {
+                  wv?.clearCache(true)
+                  wv?.clearHistory()
+                  wv?.clearFormData()
+              } catch (_: Throwable) {
+              }
+          }
+
+          @SuppressLint("SetJavaScriptEnabled")
+          @Composable
+          fun IncognitoOtpWebViewScreen(reqId: Int) {
+              val ctx = LocalContext.current
+              BackHandler {
+                  AutomatorState.finishWebOtp(reqId, null, "Cancelled by user")
+              }
+
+              var statusMsg by remember(reqId) { mutableStateOf("Reading magic link from clipboard...") }
+              var loadedUrl by remember(reqId) { mutableStateOf<String?>(null) }
+              var pageProgress by remember(reqId) { mutableIntStateOf(0) }
+              var webViewRef by remember(reqId) { mutableStateOf<WebView?>(null) }
+
+              DisposableEffect(reqId) {
+                  onDispose {
+                      val wv = webViewRef
+                      webViewRef = null
+                      try { wv?.stopLoading() } catch (_: Throwable) { }
+                      wipeWebViewData(wv)
+                      try { wv?.destroy() } catch (_: Throwable) { }
+                  }
+              }
+
+              // Read clipboard magic link once this Activity gains foreground focus
+              LaunchedEffect(reqId) {
+                  val urlRe = Regex("""https?://\S+""")
+                  val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  val end = System.currentTimeMillis() + 8_000
+                  var found: String? = null
+                  while (System.currentTimeMillis() < end && found == null) {
+                      val txt = try {
+                          cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim()
+                      } catch (_: Throwable) {
+                          null
+                      }
+                      if (!txt.isNullOrBlank()) {
+                          found = urlRe.find(txt)?.value
+                      }
+                      if (found == null) delay(250)
+                  }
+                  if (found == null) {
+                      AutomatorState.finishWebOtp(reqId, null, "Magic link not found on clipboard")
+                      return@LaunchedEffect
+                  }
+                  statusMsg = "Loading magic link in Incognito WebView..."
+                  loadedUrl = found
+                  webViewRef?.let { wv ->
+                      wipeWebViewData(wv)
+                      wv.loadUrl(found)
+                  }
+              }
+
+              // Poll the rendered page inside WebView for the 6-digit OTP code
+              LaunchedEffect(reqId, loadedUrl) {
+                  val url = loadedUrl ?: return@LaunchedEffect
+                  val js = """
+                      (function() {
+                        var t = (document.body && document.body.innerText) ? document.body.innerText : '';
+                        var low = t.toLowerCase();
+                        if (low.indexOf('verification code') === -1 &&
+                            low.indexOf('copy code') === -1 &&
+                            low.indexOf('enter this') === -1) {
+                          return '';
+                        }
+                        var lines = t.split(/\r?\n/);
+                        for (var i = 0; i < lines.length; i++) {
+                          var s = lines[i].trim();
+                          if (/^\d{6}$/.test(s)) return s;
+                        }
+                        var m = t.match(/\b(\d{6})\b/);
+                        return m ? m[1] : '';
+                      })();
+                  """.trimIndent()
+                  val otpDigitsRe = Regex("""^\d{6}$""")
+                  val end = System.currentTimeMillis() + 110_000
+                  while (System.currentTimeMillis() < end && AutomatorState.webOtpDone < reqId) {
+                      val wv = webViewRef
+                      if (wv != null) {
+                          wv.evaluateJavascript(js) { raw ->
+                              val cleaned = raw?.trim()?.removeSurrounding("\"")?.trim() ?: ""
+                              if (otpDigitsRe.matches(cleaned) && AutomatorState.webOtpDone < reqId) {
+                                  val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                  cm.setPrimaryClip(ClipData.newPlainText("otp", cleaned))
+                                  wipeWebViewData(wv)
+                                  AutomatorState.finishWebOtp(reqId, cleaned)
+                              }
+                          }
+                      }
+                      delay(600)
+                  }
+                  if (url.isNotEmpty() && AutomatorState.webOtpDone < reqId) {
+                      wipeWebViewData(webViewRef)
+                      AutomatorState.finishWebOtp(reqId, null, "OTP page did not show code in WebView")
+                  }
+              }
+
+              Column(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .systemBarsPadding()
+              ) {
+                  Row(
+                      Modifier
+                          .fillMaxWidth()
+                          .padding(horizontal = 12.dp, vertical = 8.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                  ) {
+                      Column(Modifier.weight(1f)) {
+                          Text("Incognito WebView OTP", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                          Text(statusMsg, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                      }
+                      TextButton(onClick = { AutomatorState.finishWebOtp(reqId, null, "Cancelled by user") }) {
+                          Text("Cancel")
+                      }
+                  }
+                  if (pageProgress in 1..99) {
+                      LinearProgressIndicator(progress = { pageProgress / 100f }, modifier = Modifier.fillMaxWidth())
+                  }
+                  AndroidView(
+                      factory = { context ->
+                          WebView(context).apply {
+                              wipeWebViewData(this)
+                              settings.apply {
+                                  javaScriptEnabled = true
+                                  domStorageEnabled = true
+                                  databaseEnabled = true
+                                  cacheMode = WebSettings.LOAD_NO_CACHE
+                                  saveFormData = false
+                                  useWideViewPort = true
+                                  loadWithOverviewMode = true
+                                  userAgentString = userAgentString.replace("; wv", "")
+                              }
+                              CookieManager.getInstance().apply {
+                                  setAcceptCookie(true)
+                                  setAcceptThirdPartyCookies(this@apply, true)
+                              }
+                              webChromeClient = object : android.webkit.WebChromeClient() {
+                                  override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                      pageProgress = newProgress
+                                  }
+                              }
+                              webViewClient = object : WebViewClient() {
+                                  override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                      val scheme = request?.url?.scheme?.lowercase() ?: ""
+                                      return scheme != "http" && scheme != "https"
+                                  }
+
+                                  override fun onPageFinished(view: WebView?, url: String?) {
+                                      statusMsg = "Checking page for 6-digit OTP..."
+                                  }
+                              }
+                              webViewRef = this
+                              loadedUrl?.let { loadUrl(it) }
+                          }
+                      },
+                      modifier = Modifier.fillMaxSize()
+                  )
+              }
+          }
+
           @Composable
           fun AutomatorApp() {
               val ctx = LocalContext.current
@@ -2779,6 +2812,8 @@ jobs:
               val status by AutomatorState.status.collectAsState()
               val logs by AutomatorState.logs.collectAsState()
               val savedEmails by AutomatorState.savedEmails.collectAsState()
+              val webOtpReq by AutomatorState.webOtpReq.collectAsState()
+              val webOtpDone by AutomatorState.webOtpDoneFlow.collectAsState()
 
               val view = LocalView.current
               DisposableEffect(isRunning) {
@@ -2786,28 +2821,30 @@ jobs:
                   onDispose { view.keepScreenOn = false }
               }
 
+              if (webOtpReq > webOtpDone) {
+                  IncognitoOtpWebViewScreen(webOtpReq)
+                  return
+              }
+
               var tab by remember { mutableIntStateOf(0) }
               var countText by remember { mutableStateOf(initial.accountCount.toString()) }
               var claudePkg by remember { mutableStateOf(initial.claudePackage) }
               var duckPkg by remember { mutableStateOf(initial.duckPackage) }
               var gmailPkg by remember { mutableStateOf(initial.gmailPackage) }
-              var browserPkg by remember { mutableStateOf(initial.browserPackage) }
               var showSettings by remember { mutableStateOf(false) }
               var confirmClearEmails by remember { mutableStateOf(false) }
 
               var claudeOk by remember { mutableStateOf(true) }
               var duckOk by remember { mutableStateOf(true) }
               var gmailOk by remember { mutableStateOf(true) }
-              var browserOk by remember { mutableStateOf(true) }
               var batteryOk by remember { mutableStateOf(false) }
 
-              LaunchedEffect(claudePkg, duckPkg, gmailPkg, browserPkg) {
+              LaunchedEffect(claudePkg, duckPkg, gmailPkg) {
                   while (true) {
                       val pm = ctx.packageManager
                       claudeOk = pm.getLaunchIntentForPackage(claudePkg) != null
                       duckOk = pm.getLaunchIntentForPackage(duckPkg) != null
                       gmailOk = pm.getLaunchIntentForPackage(gmailPkg) != null
-                      browserOk = pm.getLaunchIntentForPackage(browserPkg) != null
                       batteryOk = try {
                           (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager)
                               .isIgnoringBatteryOptimizations(ctx.packageName)
@@ -2856,7 +2893,7 @@ jobs:
                               AutomatorState.saveCount(ctx, n)
                           }
 
-                          val setupOk = serviceConnected && claudeOk && duckOk && gmailOk && browserOk
+                          val setupOk = serviceConnected && claudeOk && duckOk && gmailOk
                           if (!setupOk) {
                               Text(
                                   "Setup incomplete. Open Settings above to check permissions and installed apps.",
@@ -2873,8 +2910,7 @@ jobs:
                                           accountCount = countText.toIntOrNull()?.coerceAtLeast(1) ?: 1,
                                           claudePackage = claudePkg.ifBlank { "com.anthropic.claude" },
                                           duckPackage = duckPkg.ifBlank { "com.duckduckgo.mobile.android" },
-                                          gmailPackage = gmailPkg.ifBlank { AutomatorState.detectGmailPackage(ctx) },
-                                          browserPackage = browserPkg.ifBlank { AutomatorState.detectBrowserPackage(ctx) }
+                                          gmailPackage = gmailPkg.ifBlank { AutomatorState.detectGmailPackage(ctx) }
                                       )
                                       AutomatorState.serviceInstance?.startAutomation(cfg)
                                   },
@@ -2995,12 +3031,12 @@ jobs:
                   if (showSettings) {
                       AlertDialog(
                           onDismissRequest = {
-                              AutomatorState.savePackages(ctx, claudePkg, duckPkg, gmailPkg, browserPkg)
+                              AutomatorState.savePackages(ctx, claudePkg, duckPkg, gmailPkg)
                               showSettings = false
                           },
                           confirmButton = {
                               TextButton(onClick = {
-                                  AutomatorState.savePackages(ctx, claudePkg, duckPkg, gmailPkg, browserPkg)
+                                  AutomatorState.savePackages(ctx, claudePkg, duckPkg, gmailPkg)
                                   showSettings = false
                               }) { Text("Done") }
                           },
@@ -3050,13 +3086,6 @@ jobs:
                                       value = gmailPkg,
                                       onValueChange = { gmailPkg = it.trim() },
                                       label = { Text("Gmail package") },
-                                      singleLine = true
-                                  )
-                                  PermRow("Browser for Incognito OTP", browserOk, "Used to open the magic link in a new Incognito tab.", null) { }
-                                  OutlinedTextField(
-                                      value = browserPkg,
-                                      onValueChange = { browserPkg = it.trim() },
-                                      label = { Text("Browser package") },
                                       singleLine = true
                                   )
                               }
