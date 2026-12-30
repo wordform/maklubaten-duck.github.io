@@ -9,7 +9,7 @@ jobs:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: '8.11.1' }
+        with: { gradle-version: '9.3.1' }
       - name: Create project
         run: |
           mkdir -p app/src/main/java/app/tiny/tor
@@ -25,10 +25,10 @@ jobs:
           EOF
           echo "android.useAndroidX=true" > gradle.properties
           cat > app/build.gradle << 'EOF'
-          plugins { id 'com.android.application' version '8.10.1' }
+          plugins { id 'com.android.application' version '9.1.1' }
           android {
             namespace 'app.tiny.tor'
-            compileSdk 36
+            compileSdk 37
             defaultConfig { applicationId 'app.tiny.tor'; minSdk 24; targetSdk 35; versionCode 1; versionName '1.0' }
             splits { abi { enable true; reset(); include 'arm64-v8a', 'armeabi-v7a'; universalApk false } }
             packaging { jniLibs { useLegacyPackaging true } }
