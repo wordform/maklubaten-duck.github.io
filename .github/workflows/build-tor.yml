@@ -1,0 +1,170 @@
+name: Build lightweight Tor browser
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.11.1' }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/app/tiny/tor
+          cat > settings.gradle << 'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement {
+            repositories {
+              google(); mavenCentral()
+              maven { url 'https://raw.githubusercontent.com/guardianproject/gpmaven/master' }
+            }
+          }
+          include ':app'
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          cat > app/build.gradle << 'EOF'
+          plugins { id 'com.android.application' version '8.10.1' }
+          android {
+            namespace 'app.tiny.tor'
+            compileSdk 36
+            defaultConfig { applicationId 'app.tiny.tor'; minSdk 24; targetSdk 35; versionCode 1; versionName '1.0' }
+            splits { abi { enable true; reset(); include 'arm64-v8a', 'armeabi-v7a'; universalApk false } }
+            packaging { jniLibs { useLegacyPackaging true } }
+            buildTypes { release {
+              minifyEnabled true
+              shrinkResources true
+              proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'rules.pro'
+              signingConfig signingConfigs.debug
+            } }
+          }
+          dependencies {
+            implementation 'info.guardianproject:tor-android:0.4.9.9.1'
+            implementation 'androidx.webkit:webkit:1.12.1'
+          }
+          EOF
+          cat > app/rules.pro << 'EOF'
+          -keep class org.torproject.jni.** { *; }
+          -keep class net.freehaven.tor.control.** { *; }
+          -dontwarn net.freehaven.tor.control.**
+          EOF
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Tiny Tor" android:usesCleartextTraffic="true">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name="org.torproject.jni.TorService" android:exported="false"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/app/tiny/tor/MainActivity.java << 'EOF'
+          package app.tiny.tor;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.os.*;
+          import android.view.inputmethod.EditorInfo;
+          import android.webkit.*;
+          import android.widget.*;
+          import androidx.webkit.*;
+          import org.torproject.jni.TorService;
+
+          public class MainActivity extends Activity {
+            private WebView web;
+            private EditText bar;
+            private TorService tor;
+            private boolean on, ready;
+
+            private final BroadcastReceiver status = new BroadcastReceiver() {
+              public void onReceive(Context c, Intent i) {
+                String s = i.getStringExtra(TorService.EXTRA_STATUS);
+                if (TorService.STATUS_ON.equals(s)) { on = true; connect(); }
+              }
+            };
+            private final ServiceConnection conn = new ServiceConnection() {
+              public void onServiceConnected(ComponentName n, IBinder b) {
+                tor = ((TorService.LocalBinder) b).getService();
+                connect();
+              }
+              public void onServiceDisconnected(ComponentName n) { tor = null; }
+            };
+
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              root.setFitsSystemWindows(true);
+              bar = new EditText(this);
+              bar.setSingleLine();
+              bar.setHint("Connecting to Tor...");
+              bar.setImeOptions(EditorInfo.IME_ACTION_GO);
+              bar.setText(getPreferences(0).getString("url", ""));
+              bar.setOnEditorActionListener((v, a, e) -> { go(); return true; });
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.setWebViewClient(new WebViewClient() {
+                public void onPageFinished(WebView v, String url) {
+                  if (url.startsWith("http")) bar.setText(url);
+                }
+              });
+              root.addView(bar);
+              root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
+              setContentView(root);
+
+              IntentFilter f = new IntentFilter(TorService.ACTION_STATUS);
+              if (Build.VERSION.SDK_INT >= 33) registerReceiver(status, f, Context.RECEIVER_NOT_EXPORTED);
+              else registerReceiver(status, f);
+              bindService(new Intent(this, TorService.class), conn, BIND_AUTO_CREATE);
+            }
+
+            private void connect() {
+              if (!on || tor == null || ready) return;
+              if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                bar.setHint("Update Android System WebView");
+                return;
+              }
+              int port = tor.getSocksPort() > 0 ? tor.getSocksPort() : 9050;
+              ProxyConfig p = new ProxyConfig.Builder().addProxyRule("socks5://127.0.0.1:" + port).build();
+              ProxyController.getInstance().setProxyOverride(p, getMainExecutor(), () -> {
+                ready = true;
+                bar.setHint("Connected. Paste link, press Go");
+                if (bar.length() > 0) go();
+              });
+            }
+
+            private void go() {
+              if (!ready) {
+                Toast.makeText(this, "Still connecting", Toast.LENGTH_SHORT).show();
+                return;
+              }
+              String u = bar.getText().toString().trim();
+              if (u.isEmpty()) return;
+              if (!u.contains("://")) u = "http://" + u;
+              getPreferences(0).edit().putString("url", u).apply();
+              web.loadUrl(u);
+            }
+
+            public void onBackPressed() {
+              if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+            }
+
+            protected void onDestroy() {
+              unregisterReceiver(status);
+              unbindService(conn);
+              super.onDestroy();
+            }
+          }
+          EOF
+      - run: gradle assembleRelease
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          files: app/build/outputs/apk/release/*.apk
